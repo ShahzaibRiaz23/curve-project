@@ -10,7 +10,7 @@ Artisan::command('inspire', function (): void {
     $this->comment(Inspiring::quote());
 })->purpose('Display an inspiring quote')->hourly();
 
-Schedule::command('curve:sync patients-appointments')
+Schedule::command('integrations:sync')
     ->everyFifteenMinutes()
     ->withoutOverlapping(30)
-    ->appendOutputTo(storage_path('logs/curve-sync.log'));
+    ->appendOutputTo(storage_path('logs/integration-sync.log'));

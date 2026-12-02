@@ -72,6 +72,8 @@ class CurveSyncCommand extends Command
             $created = (int) ($summary['created'] ?? 0);
             $updated = (int) ($summary['updated'] ?? 0);
             $skipped = (int) ($summary['skipped'] ?? 0);
+            $ghlSynced = (int) ($summary['ghl_synced'] ?? 0);
+            $ghlErrors = (int) ($summary['ghl_errors'] ?? 0);
             $errors = (array) ($summary['errors'] ?? []);
             $errorCount = count($errors);
 
@@ -80,12 +82,14 @@ class CurveSyncCommand extends Command
             }
 
             $this->line(sprintf(
-                '%s: fetched %d, created %d, updated %d, skipped %d, errors %d',
+                '%s: fetched %d, created %d, updated %d, skipped %d, ghl_synced %d, ghl_errors %d, errors %d',
                 $entityName,
                 $fetched,
                 $created,
                 $updated,
                 $skipped,
+                $ghlSynced,
+                $ghlErrors,
                 $errorCount
             ));
 

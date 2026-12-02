@@ -134,7 +134,7 @@ class CurveSyncService
                         throw new RuntimeException('Operatory record missing id.');
                     }
 
-                    $curveClinicId = isset($record['clinicId']) && $record['clinicId'] !== null && $record['clinicId'] !== ''
+                    $curveClinicId = isset($record['clinicId']) && $record['clinicId'] !== ''
                         ? (int) $record['clinicId']
                         : (int) $clinic->curve_id;
 
@@ -143,7 +143,7 @@ class CurveSyncService
                         'curve_id' => $record['id'],
                     ];
 
-                    $providerCurveId = isset($record['providerId']) && $record['providerId'] !== null && $record['providerId'] !== ''
+                    $providerCurveId = isset($record['providerId']) && $record['providerId'] !== ''
                         ? (string) $record['providerId']
                         : null;
 
@@ -231,7 +231,7 @@ class CurveSyncService
                 ];
 
                 $status = $this->upsert(CurveProvider::class, $keys, $values);
-                
+
                 ${$status}++;
             } catch (\Throwable $e) {
                 $errors[] = [
@@ -347,12 +347,23 @@ class CurveSyncService
         try {
             $records = $this->fetchAll($path, $query);
         } catch (\Throwable $e) {
-            return ['entity' => $entity, 'fetched' => 0, 'created' => 0, 'updated' => 0, 'skipped' => 0,
-                'errors' => [['id' => null, 'message' => $e->getMessage()]]];
+            return [
+                'entity' => $entity,
+                'fetched' => 0,
+                'created' => 0,
+                'updated' => 0,
+                'skipped' => 0,
+                'ghl_synced' => 0,
+                'ghl_errors' => 0,
+                'errors' => [['id' => null, 'message' => $e->getMessage()]],
+            ];
         }
 
         $created = $updated = $skipped = 0;
+        $ghlSynced = $ghlErrors = 0;
         $errors = [];
+        $syncedModels = [];
+
         foreach ($records as $record) {
             if ($entity === 'appointments' && empty($record['patientId'])) {
                 // The appointment endpoint also returns non-patient schedule entries.
@@ -371,28 +382,138 @@ class CurveSyncService
                 $incomingUpdatedAt = $entity === 'appointments' ? $this->parseDate($record['updatedAt'] ?? null) : null;
                 if ($existing && $incomingUpdatedAt && $existing->curve_updated_at?->equalTo($incomingUpdatedAt)) {
                     $skipped++;
+                    $syncedModels[] = $existing;
                     continue;
                 }
 
-                $before = $existing?->getAttributes();
+                $before = $existing ? clone $existing : null;
                 $save($record);
                 $saved = $entity === 'patients'
                     ? CurvePatient::where('curve_id', $id)->first()
                     : CurveAppointment::where('curve_id', $id)->where('start_time', $startTime)->first();
+                if (! $saved) {
+                    throw new RuntimeException("{$entity} record [{$id}] was not persisted.");
+                }
+
                 if (! $existing) {
                     $created++;
-                } elseif ($before === $saved?->getAttributes()) {
+                } elseif (! $this->modelsHaveChanged($before, $saved)) {
                     $skipped++;
                 } else {
                     $updated++;
                 }
+                $syncedModels[] = $saved;
             } catch (\Throwable $e) {
                 $errors[] = ['id' => $record['id'] ?? null, 'message' => $e->getMessage()];
             }
         }
 
-        return ['entity' => $entity, 'fetched' => count($records), 'created' => $created, 'updated' => $updated,
-            'skipped' => $skipped, 'errors' => $errors];
+        if (in_array($entity, ['patients', 'appointments'], true) && ! empty($syncedModels)) {
+            [$ghlSynced, $ghlErrors, $ghlErrorItems] = $this->pushSyncedModelsToGhl($entity, $syncedModels);
+            foreach ($ghlErrorItems as $ghlError) {
+                $errors[] = $ghlError;
+            }
+        }
+
+        return [
+            'entity' => $entity,
+            'fetched' => count($records),
+            'created' => $created,
+            'updated' => $updated,
+            'skipped' => $skipped,
+            'ghl_synced' => $ghlSynced,
+            'ghl_errors' => $ghlErrors,
+            'errors' => $errors,
+        ];
+    }
+
+    protected function modelsHaveChanged(?Model $before, Model $after): bool
+    {
+        if (! $before) {
+            return true;
+        }
+
+        $ignoredAttributes = [
+            'created_at',
+            'updated_at',
+            'curve_updated_at',
+            'ghl_contact_id',
+            'ghl_appointment_id',
+            'ghl_appointment_status',
+            'ghl_synced_at',
+            'ghl_sync_hash',
+        ];
+
+        foreach (array_keys($after->getAttributes()) as $attribute) {
+            if (in_array($attribute, $ignoredAttributes, true)) {
+                continue;
+            }
+
+            $beforeValue = $before->getAttribute($attribute);
+            $afterValue = $after->getAttribute($attribute);
+
+            if ($before->hasCast($attribute, ['datetime', 'date', 'timestamp', 'custom_datetime'])) {
+                $beforeValue = $beforeValue ? Carbon::parse($beforeValue)->format('Y-m-d H:i:s') : null;
+                $afterValue = $afterValue ? Carbon::parse($afterValue)->format('Y-m-d H:i:s') : null;
+            } elseif (is_array($beforeValue) || is_array($afterValue)) {
+                $beforeValue = $this->normalizeForComparison($beforeValue);
+                $afterValue = $this->normalizeForComparison($afterValue);
+            } elseif ($beforeValue !== null || $afterValue !== null) {
+                $beforeValue = (string) $beforeValue;
+                $afterValue = (string) $afterValue;
+            }
+
+            if ($beforeValue !== $afterValue) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Push newly created or updated local models to GoHighLevel.
+     *
+     * @param  array<int, Model>  $models
+     * @return array{0: int, 1: int, 2: array<int, array{id: mixed, message: string}>}
+     */
+    protected function pushSyncedModelsToGhl(string $entity, array $models): array
+    {
+        $ghlService = app(GhlSyncService::class);
+        $synced = 0;
+        $failed = 0;
+        $errorItems = [];
+
+        foreach ($models as $model) {
+            try {
+                $ok = $entity === 'patients' && $model instanceof CurvePatient
+                    ? $ghlService->syncPatientToGhl($model)
+                    : ($entity === 'appointments' && $model instanceof CurveAppointment
+                        ? $ghlService->syncAppointmentToGhl(
+                            $model,
+                            $ghlService->calendarIdForAppointment($model)
+                        )
+                        : false);
+
+                if ($ok) {
+                    $synced++;
+                } else {
+                    $failed++;
+                    $errorItems[] = [
+                        'id' => $model->curve_id ?? $model->id ?? null,
+                        'message' => "GHL {$entity} sync returned false",
+                    ];
+                }
+            } catch (\Throwable $e) {
+                $failed++;
+                $errorItems[] = [
+                    'id' => $model->curve_id ?? $model->id ?? null,
+                    'message' => "GHL {$entity} sync error: {$e->getMessage()}",
+                ];
+            }
+        }
+
+        return [$synced, $failed, $errorItems];
     }
 
     /**

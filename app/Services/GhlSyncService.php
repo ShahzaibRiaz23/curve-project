@@ -20,8 +20,8 @@ class GhlSyncService
     public function __construct()
     {
         $this->baseUrl = (string) config('services.ghl.base_url', env('GHL_API_BASE_URL', 'https://services.leadconnectorhq.com'));
-        $this->accessToken = (string) config('services.ghl.access_token', env('GHL_ACCESS_TOKEN'));
-        $this->locationId = (string) config('services.ghl.location_id', env('GHL_LOCATION_ID'));
+        $this->accessToken = (string) config('services.ghl.access_token', '');
+        $this->locationId = (string) config('services.ghl.location_id', '');
     }
 
     public function testConnection(): void
@@ -45,31 +45,68 @@ class GhlSyncService
 
     public function syncPatientToGhl(CurvePatient $patient): bool
     {
-        if (empty($patient->email) && empty($patient->phone)) {
-            Log::warning("GHL Sync skipped: CurvePatient {$patient->id} has neither email nor phone.");
+        if ($this->accessToken === '' || $this->locationId === '') {
+            Log::error('GHL patient sync requires an access token and location ID.');
+
             return false;
         }
 
-        $payload = array_filter([
-            'locationId' => $this->locationId,
-            'firstName' => $patient->first_name ?? null,
-            'lastName' => $patient->last_name ?? null,
-            'email' => $patient->email ?: null,
-            'phone' => $patient->phone ?: null,
-            'tags' => ['Curve Patient'],
-        ], fn($value) => $value !== null);
+        $isUpdate = !empty($patient->ghl_contact_id);
+        $payload = $this->patientPayload($patient, !$isUpdate);
+
+        if (!$isUpdate && empty($payload['email']) && empty($payload['phone'])) {
+            Log::warning("GHL Sync skipped: CurvePatient {$patient->id} has no valid email or phone.");
+
+            return false;
+        }
+
+        $syncHash = $this->hashPayload($payload);
+
+        if ($isUpdate && hash_equals((string) $patient->ghl_sync_hash, $syncHash)) {
+            return true;
+        }
 
         try {
-            if (!empty($patient->ghl_contact_id)) {
+            $duplicateContactConflict = false;
+
+            if ($isUpdate) {
                 $url = "{$this->baseUrl}/contacts/{$patient->ghl_contact_id}";
                 $response = Http::withHeaders($this->getHeaders())->put($url, $payload);
             } else {
-                $url = "{$this->baseUrl}/contacts/";
+                $url = "{$this->baseUrl}/contacts/upsert";
+                $payload['tags'] = ['Curve Patient'];
                 $response = Http::withHeaders($this->getHeaders())->post($url, $payload);
+
+                $duplicateContactId = (string) $response->json('meta.contactId', '');
+                if ($response->status() === 400 && $duplicateContactId !== '') {
+                    $existingResponse = Http::withHeaders($this->getHeaders())
+                        ->get("{$this->baseUrl}/contacts/{$duplicateContactId}");
+                    $existingContact = $existingResponse->json('contact', []);
+
+                    if ($existingResponse->successful()
+                        && is_array($existingContact)
+                        && $this->duplicateContactMatchesPatient($existingContact, $patient)) {
+                        $patient->forceFill(['ghl_contact_id' => $duplicateContactId])->save();
+                        $updatePayload = $this->patientPayload($patient, false);
+                        $syncHash = $this->hashPayload($updatePayload);
+                        $response = Http::withHeaders($this->getHeaders())
+                            ->put("{$this->baseUrl}/contacts/{$duplicateContactId}", $updatePayload);
+                    } else {
+                        $duplicateContactConflict = true;
+                    }
+                }
             }
 
             if ($response->failed()) {
-                Log::error("GHL patient sync failed for CurvePatient {$patient->id}: " . $response->body());
+                $body = $response->json();
+                $validationFields = is_array($body['errors'] ?? null) ? array_keys($body['errors']) : [];
+                Log::error("GHL patient sync failed for CurvePatient {$patient->id}.", [
+                    'http_status' => $response->status(),
+                    'validation_fields' => $validationFields,
+                    'duplicate_contact_conflict' => $duplicateContactConflict,
+                    'response_body' => $response->body(),
+                ]);
+
                 return false;
             }
 
@@ -79,6 +116,7 @@ class GhlSyncService
                 $patient->forceFill([
                     'ghl_contact_id' => $ghlContactId,
                     'ghl_synced_at' => now(),
+                    'ghl_sync_hash' => $syncHash,
                 ])->save();
 
                 return true;
@@ -93,6 +131,12 @@ class GhlSyncService
 
     public function syncAppointmentToGhl(CurveAppointment $appointment, string $calendarId): bool
     {
+        if ($this->accessToken === '' || $this->locationId === '' || $calendarId === '') {
+            Log::error("GHL appointment sync configuration is incomplete for CurveAppointment {$appointment->id}.");
+
+            return false;
+        }
+
         $patient = $appointment->patient ?? CurvePatient::where('curve_id', $appointment->curve_patient_id)->first();
 
         if (!$patient) {
@@ -105,20 +149,12 @@ class GhlSyncService
             return false;
         }
 
-        $tz = $appointment->timezone ?: 'America/Toronto';
-        $startTime = Carbon::parse($appointment->start_time, $tz);
-        $endTime = $startTime->copy()->addMinutes((int) ($appointment->length_minutes ?: 30));
+        $payload = $this->appointmentPayload($appointment, $patient, $calendarId);
+        $syncHash = $this->hashPayload($payload);
 
-        $payload = [
-            'calendarId' => $calendarId,
-            'locationId' => $this->locationId,
-            'contactId' => $patient->ghl_contact_id,
-            'startTime' => $startTime->toIso8601String(),
-            'endTime' => $endTime->toIso8601String(),
-            'title' => "Curve Appointment #{$appointment->curve_id}",
-            'appointmentStatus' => 'confirmed',
-            'ignoreFreeSlotValidation' => true,
-        ];
+        if ($appointment->ghl_appointment_id && hash_equals((string) $appointment->ghl_sync_hash, $syncHash)) {
+            return true;
+        }
 
         try {
             if (!empty($appointment->ghl_appointment_id)) {
@@ -130,7 +166,9 @@ class GhlSyncService
             }
 
             if ($response->failed()) {
-                Log::error("GHL appointment sync failed for CurveAppointment {$appointment->id}: " . $response->body());
+                Log::error("GHL appointment sync failed for CurveAppointment {$appointment->id} with HTTP {$response->status()}.", [
+                    'response_body' => $response->body(),
+                ]);
                 return false;
             }
 
@@ -143,6 +181,7 @@ class GhlSyncService
                 $appointment->forceFill([
                     'ghl_appointment_id' => $ghlAppointmentId,
                     'ghl_synced_at' => now(),
+                    'ghl_sync_hash' => $syncHash,
                 ])->save();
 
                 return true;
@@ -154,6 +193,163 @@ class GhlSyncService
             return false;
         }
     }
+
+    public function handleWebhookPayload(array $payload): array
+    {
+        return app(GhlAppointmentImportService::class)->handleWebhookPayload($payload);
+    }
+
+    public function syncAppointmentsFromGhl(): array
+    {
+        return app(GhlAppointmentImportService::class)->syncAppointments();
+    }
+
+    public function calendarIdForAppointment(CurveAppointment $appointment): string
+    {
+        $calendarId = (string) config('services.ghl.calendar_id', '');
+        if ($calendarId !== '') {
+            return $calendarId;
+        }
+
+        foreach ((array) config('services.ghl.curve_calendar_map', []) as $mappedCalendarId => $mapping) {
+            if ((string) ($mapping['clinic_id'] ?? '') === (string) $appointment->curve_clinic_id) {
+                return (string) $mappedCalendarId;
+            }
+        }
+
+        throw new \RuntimeException('No GHL calendar is configured for this Curve appointment.');
+    }
+
+    public function markPatientSyncedFromGhl(CurvePatient $patient): void
+    {
+        $payload = $this->patientPayload($patient, false);
+        $patient->forceFill([
+            'ghl_synced_at' => now(),
+            'ghl_sync_hash' => $this->hashPayload($payload),
+        ])->save();
+    }
+
+    public function markAppointmentSyncedFromGhl(CurveAppointment $appointment, string $calendarId): void
+    {
+        $patient = $appointment->patient ?? CurvePatient::where('curve_id', $appointment->curve_patient_id)->first();
+        if (!$patient || !$patient->ghl_contact_id) {
+            throw new \RuntimeException("GHL contact is not linked to the patient for Curve appointment {$appointment->id}.");
+        }
+
+        $payload = $this->appointmentPayload($appointment, $patient, $calendarId);
+        $appointment->forceFill([
+            'ghl_synced_at' => now(),
+            'ghl_sync_hash' => $this->hashPayload($payload),
+        ])->save();
+    }
+
+    protected function patientPayload(CurvePatient $patient, bool $includeLocation = true): array
+    {
+        $email = trim((string) $patient->email);
+        if ($email === '' || filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
+            $email = '';
+        }
+
+        $phone = trim((string) $patient->phone);
+        $phoneDigits = preg_replace('/\D+/', '', $phone) ?? '';
+        if (preg_match('/^[+0-9().\-\s]+$/D', $phone) !== 1
+            || strlen($phoneDigits) < 7
+            || strlen($phoneDigits) > 15) {
+            $phone = '';
+        } elseif (substr($phone, 0, 1) === '+') {
+            $phone = '+' . $phoneDigits;
+        } elseif (strlen($phoneDigits) === 10) {
+            $phone = '+1' . $phoneDigits;
+        } else {
+            $phone = '+' . $phoneDigits;
+        }
+
+        $firstName = trim((string) $patient->first_name);
+        $lastName = trim((string) $patient->last_name);
+
+        $data = [
+            'firstName' => $firstName ?: null,
+            'lastName' => $lastName ?: null,
+            'email' => $email ?: null,
+            'phone' => $phone ?: null,
+        ];
+
+        if ($includeLocation) {
+            $data = ['locationId' => $this->locationId] + $data;
+        }
+
+        return array_filter($data, fn ($value) => $value !== null);
+    }
+
+    /**
+     * Only link a duplicate after verifying identity, never from a matching phone alone.
+     *
+     * @param  array<string, mixed>  $contact
+     */
+    protected function duplicateContactMatchesPatient(array $contact, CurvePatient $patient): bool
+    {
+        $patientEmail = strtolower(trim((string) $patient->email));
+        $contactEmail = strtolower(trim((string) ($contact['email'] ?? '')));
+        if ($patientEmail !== '' && filter_var($patientEmail, FILTER_VALIDATE_EMAIL) !== false) {
+            return $patientEmail === $contactEmail;
+        }
+
+        $patientPhone = preg_replace('/\D+/', '', (string) $patient->phone) ?? '';
+        $contactPhone = preg_replace('/\D+/', '', (string) ($contact['phone'] ?? '')) ?? '';
+        $patientFirstName = strtolower(trim((string) $patient->first_name));
+        $patientLastName = strtolower(trim((string) $patient->last_name));
+        $contactFirstName = strtolower(trim((string) ($contact['firstName'] ?? '')));
+        $contactLastName = strtolower(trim((string) ($contact['lastName'] ?? '')));
+
+        return $patientPhone !== ''
+            && $patientPhone === $contactPhone
+            && $patientFirstName !== ''
+            && $patientLastName !== ''
+            && $patientFirstName === $contactFirstName
+            && $patientLastName === $contactLastName;
+    }
+
+    protected function appointmentPayload(CurveAppointment $appointment, CurvePatient $patient, string $calendarId): array
+    {
+        $timezone = $appointment->timezone ?: 'America/Toronto';
+        $localStartTime = $appointment->start_time instanceof Carbon
+            ? $appointment->start_time->format('Y-m-d H:i:s')
+            : (string) $appointment->start_time;
+        $startTime = Carbon::parse($localStartTime, $timezone);
+        $endTime = $startTime->copy()->addMinutes((int) ($appointment->length_minutes ?: 30));
+
+        return [
+            'calendarId' => $calendarId,
+            'locationId' => $this->locationId,
+            'contactId' => $patient->ghl_contact_id,
+            'startTime' => $startTime->toIso8601String(),
+            'endTime' => $endTime->toIso8601String(),
+            'title' => "Curve Appointment #{$appointment->curve_id}",
+            'appointmentStatus' => $this->ghlStatus($appointment->status),
+            'ignoreFreeSlotValidation' => true,
+        ];
+    }
+
+    protected function ghlStatus(?string $status): string
+    {
+        $status = strtolower((string) $status);
+
+        return match ($status) {
+            'cancel', 'cancelled', 'canceled' => 'cancelled',
+            'showed', 'completed' => 'showed',
+            'noshow', 'no show', 'no-show' => 'noshow',
+            'new', 'pending' => 'new',
+            default => 'confirmed',
+        };
+    }
+
+    protected function hashPayload(array $payload): string
+    {
+        ksort($payload);
+
+        return hash('sha256', json_encode($payload, JSON_THROW_ON_ERROR));
+    }
+
     protected function getHeaders(): array
     {
         return [
@@ -168,7 +364,7 @@ class GhlSyncService
     {
         return [
             'Authorization' => "Bearer {$this->accessToken}",
-            'Version' => '2021-04-15',
+            'Version' => '2021-07-28',
             'Content-Type' => 'application/json',
             'Accept' => 'application/json',
         ];

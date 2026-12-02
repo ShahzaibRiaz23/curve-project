@@ -37,6 +37,8 @@ class PatientService
             throw new RuntimeException('Curve API patient creation succeeded but no patient ID was returned.');
         }
 
+        $patientData = array_merge($payload, $patientData);
+
         return $this->savePatientToDatabase($patientData, $ghlContactId);
     }
 
@@ -82,32 +84,26 @@ class PatientService
         if ($ghlContactId) {
             $patient = CurvePatient::where('ghl_contact_id', $ghlContactId)->first();
             if ($patient) {
-                return $patient;
+                return $this->updatePatientFromGhl($patient, $ghlContactData, (string) $ghlContactId);
             }
         }
 
         if ($email) {
             $patient = CurvePatient::where('email', $email)->first();
             if ($patient) {
-                if ($ghlContactId && ! $patient->ghl_contact_id) {
-                    $patient->ghl_contact_id = $ghlContactId;
-                    $patient->save();
-                }
-
-                return $patient;
+                return $this->updatePatientFromGhl($patient, $ghlContactData, $ghlContactId ? (string) $ghlContactId : null);
             }
         }
 
         if ($phone) {
             $patient = CurvePatient::where('phone', $phone)->first();
             if ($patient) {
-                if ($ghlContactId && ! $patient->ghl_contact_id) {
-                    $patient->ghl_contact_id = $ghlContactId;
-                    $patient->save();
-                }
-
-                return $patient;
+                return $this->updatePatientFromGhl($patient, $ghlContactData, $ghlContactId ? (string) $ghlContactId : null);
             }
+        }
+
+        if ($preferredClinicId <= 0 || $defaultDentistId <= 0) {
+            throw new RuntimeException('Curve clinic and dentist IDs are required to create a patient from GHL.');
         }
 
         // Format and create in Curve
@@ -122,6 +118,79 @@ class PatientService
         ];
 
         return $this->createPatient($payload, $ghlContactId);
+    }
+
+    /**
+     * Update a matching Curve patient from a GHL contact.
+     *
+     * @param  array<string, mixed>  $ghlContactData
+     */
+    protected function updatePatientFromGhl(
+        CurvePatient $patient,
+        array $ghlContactData,
+        ?string $ghlContactId
+    ): CurvePatient {
+        $payload = [];
+        $attributes = [];
+
+        $firstName = $ghlContactData['firstName'] ?? $ghlContactData['first_name'] ?? null;
+        if ($firstName !== null && (string) $firstName !== (string) $patient->first_name) {
+            $payload['firstName'] = (string) $firstName;
+            $attributes['first_name'] = (string) $firstName;
+        }
+
+        $lastName = $ghlContactData['lastName'] ?? $ghlContactData['last_name'] ?? null;
+        if ($lastName !== null && (string) $lastName !== (string) $patient->last_name) {
+            $payload['lastName'] = (string) $lastName;
+            $attributes['last_name'] = (string) $lastName;
+        }
+
+        if (array_key_exists('email', $ghlContactData) && $ghlContactData['email'] !== $patient->email) {
+            $payload['email'] = $ghlContactData['email'];
+            $attributes['email'] = $ghlContactData['email'];
+        }
+
+        if (array_key_exists('phone', $ghlContactData) && $ghlContactData['phone'] !== $patient->phone) {
+            $payload['cellPhone'] = $this->formatPhone($ghlContactData['phone']);
+            $attributes['phone'] = $ghlContactData['phone'];
+        }
+
+        if ($ghlContactId && $ghlContactId !== $patient->ghl_contact_id) {
+            $attributes['ghl_contact_id'] = $ghlContactId;
+        }
+
+        if ($payload !== []) {
+            $response = CurveAuth::put("/patient/{$patient->curve_id}", $payload);
+
+            if ($response->failed()) {
+                $status = $response->status();
+                $errorMessage = $this->extractErrorMessage($response->json(), $response->reason());
+
+                throw new RuntimeException("Curve API patient update failed with HTTP {$status}: {$errorMessage}");
+            }
+
+            $responseData = $response->json();
+            $updatedPatient = $responseData['patient'] ?? $responseData;
+            if (is_array($updatedPatient) && isset($updatedPatient['id'])) {
+                $currentData = is_array($patient->raw) ? $patient->raw : [];
+                $currentData['id'] = $patient->curve_id;
+                $currentData['firstName'] = $patient->first_name;
+                $currentData['lastName'] = $patient->last_name;
+                $currentData['email'] = $patient->email;
+                $currentData['cellPhone'] = ['number' => $patient->phone];
+
+                return $this->savePatientToDatabase(
+                    array_merge($currentData, $payload, $updatedPatient),
+                    $ghlContactId
+                );
+            }
+        }
+
+        if ($attributes !== []) {
+            $patient->forceFill($attributes)->save();
+        }
+
+        return $patient->fresh() ?? $patient;
     }
 
     /**

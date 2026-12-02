@@ -78,9 +78,21 @@ The admin panel includes a settings management system that allows you to configu
 3. Use **Admin** to create or update admins.
 4. Use **Role Management** to assign or update roles and permissions.
 
-## Curve patient and appointment sync
+## Curve and GHL patient/appointment sync
 
-The Laravel scheduler runs `curve:sync patients-appointments` every 15 minutes. It syncs patients first, then appointments, avoids overlapping runs, and appends command output to `storage/logs/curve-sync.log`. Set `CURVE_APPOINTMENT_START_DATE` to the earliest appointment date you want to import; it defaults to `2000-01-01 00:00:00`.
+Run `php artisan integrations:sync` for a manual two-way sync. The command imports Curve patients and appointments into the local database and pushes changed/unlinked records to GHL, then imports GHL appointments and their attached contacts into Curve and the local database. The scheduler runs this command every 15 minutes, prevents overlapping runs, and appends output to `storage/logs/integration-sync.log`.
+
+Configure Curve credentials as described by the existing `CURVE_*` settings. For GHL, set `GHL_ACCESS_TOKEN`, `GHL_LOCATION_ID`, and either `GHL_CALENDAR_ID` or comma-separated `GHL_CALENDAR_IDS`. The private integration token needs `contacts.readonly`, `contacts.write`, `calendars/events.readonly`, and `calendars/events.write` scopes.
+
+GHL appointments created in Curve also need a matching Curve clinic, provider/dentist, and operatory ID. Set `GHL_CURVE_CALENDAR_MAP` to a JSON object keyed by GHL calendar ID, for example:
+
+```dotenv
+GHL_CURVE_CALENDAR_MAP='{"your-ghl-calendar-id":{"clinic_id":123,"provider_id":456,"operatory_id":789}}'
+```
+
+Do not use the example IDs; replace them with IDs from your Curve account. If an appointment calendar has no mapping, the sync reports an error instead of creating an appointment with invalid IDs. Contacts are imported into Curve only when attached to a GHL appointment. GHL appointment polling checks the previous 90 days and next 365 days by default; change `GHL_SYNC_LOOKBACK_DAYS` and `GHL_SYNC_LOOKAHEAD_DAYS` to adjust the window. Curve appointment imports start at `CURVE_APPOINTMENT_START_DATE` (default `2000-01-01 00:00:00`).
+
+Protect the GHL webhook by setting `GHL_WEBHOOK_SECRET` and configuring the GHL webhook to send the same value in the `X-GHL-Webhook-Secret` header. The endpoint is `POST /api/webhooks/ghl`; it processes appointment events immediately, while scheduled polling provides a periodic reconciliation.
 
 Laravel's scheduler needs an operating-system task to invoke it every minute. On Linux, add this cron entry:
 

@@ -36,6 +36,8 @@ class AppointmentService
             throw new RuntimeException('Curve API appointment creation succeeded but no appointment ID was returned.');
         }
 
+        $appointmentData = array_merge($payload, $appointmentData);
+
         return $this->saveAppointmentToDatabase($appointmentData);
     }
 
@@ -59,6 +61,19 @@ class AppointmentService
 
         $responseData = $response->json();
         $appointmentData = $responseData['appointment'] ?? $responseData;
+        if (! is_array($appointmentData)) {
+            throw new RuntimeException('Curve API appointment update returned an invalid response.');
+        }
+        if (! isset($appointmentData['id'])) {
+            $appointmentData['id'] = $curveAppointmentId;
+        }
+
+        $existing = CurveAppointment::where('curve_id', (string) $curveAppointmentId)->first();
+        $appointmentData = array_merge(
+            $existing ? $this->appointmentDataFromModel($existing) : [],
+            $payload,
+            $appointmentData
+        );
 
         return $this->saveAppointmentToDatabase($appointmentData);
     }
@@ -70,6 +85,7 @@ class AppointmentService
      */
     public function cancelAppointment(string|int $curveAppointmentId, array $data = []): CurveAppointment
     {
+        $existing = CurveAppointment::where('curve_id', (string) $curveAppointmentId)->first();
         $payload = [
             'reason' => $data['reason'] ?? 'Patient needed to reschedule',
             'addToList' => (bool) ($data['addToList'] ?? false),
@@ -107,10 +123,15 @@ class AppointmentService
             ?? $responseData;
 
         if (is_array($appointmentData) && isset($appointmentData['id'])) {
+            $appointmentData = array_merge(
+                $existing ? $this->appointmentDataFromModel($existing) : [],
+                $appointmentData
+            );
+
             return $this->saveAppointmentToDatabase($appointmentData);
         }
 
-        $local = CurveAppointment::where('curve_id', (string) $curveAppointmentId)->first();
+        $local = $existing ?? CurveAppointment::where('curve_id', (string) $curveAppointmentId)->first();
         if ($local) {
             $local->update(['status' => 'Cancel']);
             return $local->fresh();
@@ -201,6 +222,34 @@ class AppointmentService
             'curve_id' => $curveId,
             'start_time' => $formattedStartTime,
         ]));
+    }
+
+    /**
+     * Build an API-shaped baseline so partial Curve update responses retain existing fields.
+     *
+     * @return array<string, mixed>
+     */
+    protected function appointmentDataFromModel(CurveAppointment $appointment): array
+    {
+        $data = is_array($appointment->raw) ? $appointment->raw : [];
+        $data['id'] = $appointment->curve_id;
+        $data['patientId'] = $appointment->curve_patient_id;
+        $data['clinicId'] = $appointment->curve_clinic_id;
+        $data['operatoryId'] = $appointment->curve_operatory_id;
+        $data['providerId'] = $appointment->curve_provider_id;
+        $data['appointmentStatus'] = $appointment->status;
+        $data['confirmation'] = $appointment->confirmation;
+        $data['startTime'] = $appointment->start_time?->format('Y-m-d H:i:s');
+        $data['timezone'] = $appointment->timezone;
+        $data['length'] = $appointment->length_minutes;
+        $data['visitId'] = $appointment->visit_id;
+        $data['appointmentTags'] = $appointment->tag_ids ?? [];
+        $data['isRecurring'] = $appointment->is_recurring;
+        $data['isBookedOnline'] = $appointment->is_booked_online;
+        $data['createdAt'] = $appointment->curve_created_at?->toIso8601String();
+        $data['updatedAt'] = $appointment->curve_updated_at?->toIso8601String();
+
+        return $data;
     }
 
     /**
