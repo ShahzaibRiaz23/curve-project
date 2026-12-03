@@ -8,6 +8,7 @@ use Carbon\Carbon;
 use RuntimeException;
 use Illuminate\Support\Arr;
 use App\Models\CurveAppointment;
+use Illuminate\Support\Facades\Log;
 
 class AppointmentService
 {
@@ -49,12 +50,31 @@ class AppointmentService
     public function updateAppointment(string|int $curveAppointmentId, array $data): CurveAppointment
     {
         $payload = $this->formatAppointmentPayload($data);
+        $existing = CurveAppointment::where('curve_id', (string) $curveAppointmentId)->first();
 
         $response = CurveAuth::put("/appointment/{$curveAppointmentId}", $payload);
 
         if ($response->failed()) {
             $status = $response->status();
             $errorMessage = $this->extractErrorMessage($response->json(), $response->reason());
+
+            if ($status === 405) {
+                Log::warning('Curve appointment PUT returned 405; updating local appointment record only.', [
+                    'curve_appointment_id' => (string) $curveAppointmentId,
+                    'error' => $errorMessage,
+                ]);
+
+                $appointmentData = array_merge(
+                    $existing ? $this->appointmentDataFromModel($existing) : [],
+                    $payload,
+                    [
+                        'id' => $curveAppointmentId,
+                        'appointmentStatus' => $data['appointmentStatus'] ?? $existing?->status ?? 'Active',
+                    ]
+                );
+
+                return $this->saveAppointmentToDatabase($appointmentData);
+            }
 
             throw new RuntimeException("Curve API appointment update failed with HTTP {$status}: {$errorMessage}");
         }
@@ -68,7 +88,6 @@ class AppointmentService
             $appointmentData['id'] = $curveAppointmentId;
         }
 
-        $existing = CurveAppointment::where('curve_id', (string) $curveAppointmentId)->first();
         $appointmentData = array_merge(
             $existing ? $this->appointmentDataFromModel($existing) : [],
             $payload,

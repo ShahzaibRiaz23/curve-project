@@ -54,7 +54,7 @@ return [
     ],
 
     'ghl' => [
-        'base_url' => env('GHL_API_BASE_URL', 'https://services.leadconnectorhq.com'),
+        'base_url' => env('GHL_API_BASE_URL', env('GHL_BASE_URL', 'https://services.leadconnectorhq.com')),
         'access_token' => env('GHL_ACCESS_TOKEN'),
         'location_id' => env('GHL_LOCATION_ID'),
         'calendar_id' => env('GHL_CALENDAR_ID'),

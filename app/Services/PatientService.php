@@ -8,6 +8,7 @@ use Carbon\Carbon;
 use RuntimeException;
 use Illuminate\Support\Arr;
 use App\Models\CurvePatient;
+use Illuminate\Support\Facades\Log;
 
 class PatientService
 {
@@ -33,7 +34,7 @@ class PatientService
         $responseData = $response->json();
         $patientData = $responseData['patient'] ?? $responseData;
 
-        if (! isset($patientData['id'])) {
+        if (!isset($patientData['id'])) {
             throw new RuntimeException('Curve API patient creation succeeded but no patient ID was returned.');
         }
 
@@ -47,7 +48,7 @@ class PatientService
      */
     public function getPatient(int|string $curveId, bool $forceFresh = false): ?CurvePatient
     {
-        if (! $forceFresh) {
+        if (!$forceFresh) {
             $existing = CurvePatient::where('curve_id', $curveId)->first();
             if ($existing) {
                 return $existing;
@@ -63,7 +64,7 @@ class PatientService
         $responseData = $response->json();
         $patientData = $responseData['patient'] ?? $responseData;
 
-        if (! isset($patientData['id'])) {
+        if (!isset($patientData['id'])) {
             return null;
         }
 
@@ -150,9 +151,14 @@ class PatientService
             $attributes['email'] = $ghlContactData['email'];
         }
 
-        if (array_key_exists('phone', $ghlContactData) && $ghlContactData['phone'] !== $patient->phone) {
-            $payload['cellPhone'] = $this->formatPhone($ghlContactData['phone']);
-            $attributes['phone'] = $ghlContactData['phone'];
+        if (array_key_exists('phone', $ghlContactData)) {
+            $incomingPhone = $ghlContactData['phone'];
+            if (!$this->phonesMatch($incomingPhone, $patient->phone)) {
+                if ($incomingPhone !== null && $incomingPhone !== '') {
+                    $payload['cellPhone'] = $this->formatPhone($incomingPhone);
+                }
+                $attributes['phone'] = $incomingPhone;
+            }
         }
 
         if ($ghlContactId && $ghlContactId !== $patient->ghl_contact_id) {
@@ -166,23 +172,31 @@ class PatientService
                 $status = $response->status();
                 $errorMessage = $this->extractErrorMessage($response->json(), $response->reason());
 
-                throw new RuntimeException("Curve API patient update failed with HTTP {$status}: {$errorMessage}");
-            }
+                if ($status === 405) {
+                    Log::warning('Curve patient PUT returned 405; updating local patient attributes only.', [
+                        'curve_patient_id' => $patient->curve_id,
+                        'ghl_contact_id' => $ghlContactId,
+                        'error' => $errorMessage,
+                    ]);
+                } else {
+                    throw new RuntimeException("Curve API patient update failed with HTTP {$status}: {$errorMessage}");
+                }
+            } else {
+                $responseData = $response->json();
+                $updatedPatient = $responseData['patient'] ?? $responseData;
+                if (is_array($updatedPatient) && isset($updatedPatient['id'])) {
+                    $currentData = is_array($patient->raw) ? $patient->raw : [];
+                    $currentData['id'] = $patient->curve_id;
+                    $currentData['firstName'] = $patient->first_name;
+                    $currentData['lastName'] = $patient->last_name;
+                    $currentData['email'] = $patient->email;
+                    $currentData['cellPhone'] = ['number' => $patient->phone];
 
-            $responseData = $response->json();
-            $updatedPatient = $responseData['patient'] ?? $responseData;
-            if (is_array($updatedPatient) && isset($updatedPatient['id'])) {
-                $currentData = is_array($patient->raw) ? $patient->raw : [];
-                $currentData['id'] = $patient->curve_id;
-                $currentData['firstName'] = $patient->first_name;
-                $currentData['lastName'] = $patient->last_name;
-                $currentData['email'] = $patient->email;
-                $currentData['cellPhone'] = ['number' => $patient->phone];
-
-                return $this->savePatientToDatabase(
-                    array_merge($currentData, $payload, $updatedPatient),
-                    $ghlContactId
-                );
+                    return $this->savePatientToDatabase(
+                        array_merge($currentData, $payload, $updatedPatient),
+                        $ghlContactId
+                    );
+                }
             }
         }
 
@@ -191,6 +205,47 @@ class PatientService
         }
 
         return $patient->fresh() ?? $patient;
+    }
+
+    /**
+     * Compare two phone values after stripping non-digit characters (and optional US +1 prefix).
+     */
+    protected function phonesMatch(mixed $first, mixed $second): bool
+    {
+        $normFirst = $this->normalizePhoneDigits($first);
+        $normSecond = $this->normalizePhoneDigits($second);
+
+        if ($normFirst === null && $normSecond === null) {
+            return true;
+        }
+
+        if ($normFirst === null || $normSecond === null) {
+            return false;
+        }
+
+        return $normFirst === $normSecond;
+    }
+
+    protected function normalizePhoneDigits(mixed $phone): ?string
+    {
+        if (is_array($phone)) {
+            $phone = $phone['number'] ?? null;
+        }
+
+        if (!is_string($phone) && !is_numeric($phone)) {
+            return null;
+        }
+
+        $digits = preg_replace('/\D+/', '', (string) $phone);
+        if (!is_string($digits) || $digits === '') {
+            return null;
+        }
+
+        if (strlen($digits) === 11 && str_starts_with($digits, '1')) {
+            return substr($digits, 1);
+        }
+
+        return $digits;
     }
 
     /**
@@ -256,7 +311,7 @@ class PatientService
             'preferredContactMethod' => $data['preferredContactMethod'] ?? $data['preferred_contact_method'] ?? 'Cell phone',
         ];
 
-        if (! empty($data['address']) && is_array($data['address'])) {
+        if (!empty($data['address']) && is_array($data['address'])) {
             $country = (string) ($data['address']['country'] ?? 'US');
             $address = [
                 'line1' => (string) ($data['address']['line1'] ?? ''),
@@ -269,7 +324,7 @@ class PatientService
             $subdiv = $data['address']['countrySubdivision'] ?? $data['address']['state'] ?? $data['address']['province'] ?? null;
             if ($subdiv) {
                 if (strtoupper($country) === 'US') {
-                    $address['countrySubdivision'] = str_starts_with((string) $subdiv, 'US-') ? (string) $subdiv : 'US-'.ltrim((string) $subdiv, '-');
+                    $address['countrySubdivision'] = str_starts_with((string) $subdiv, 'US-') ? (string) $subdiv : 'US-' . ltrim((string) $subdiv, '-');
                 } else {
                     $address['province'] = (string) $subdiv;
                 }
@@ -278,7 +333,7 @@ class PatientService
             $payload['address'] = $address;
         }
 
-        return array_filter($payload, fn ($val) => $val !== null);
+        return array_filter($payload, fn($val) => $val !== null);
     }
 
     /**
@@ -332,7 +387,7 @@ class PatientService
             return $data;
         }
 
-        if (! is_array($data)) {
+        if (!is_array($data)) {
             return $defaultMessage ?: 'Unknown API error';
         }
 
@@ -350,7 +405,7 @@ class PatientService
             }
         }
 
-        if (! empty($data['errors'])) {
+        if (!empty($data['errors'])) {
             if (is_string($data['errors'])) {
                 return $data['errors'];
             }
@@ -359,26 +414,26 @@ class PatientService
                 foreach ($data['errors'] as $key => $err) {
                     $prefix = is_string($key) ? "{$key}: " : '';
                     if (is_string($err)) {
-                        $messages[] = $prefix.$err;
+                        $messages[] = $prefix . $err;
                     } elseif (is_array($err)) {
                         $inner = $err['error'] ?? $err;
                         if (is_array($inner)) {
                             $msg = $inner['message'] ?? $inner['error'] ?? null;
                             if (is_string($msg)) {
-                                $messages[] = $prefix.$msg;
+                                $messages[] = $prefix . $msg;
                             } else {
-                                $messages[] = $prefix.json_encode($inner);
+                                $messages[] = $prefix . json_encode($inner);
                             }
                         } elseif (is_string($inner)) {
-                            $messages[] = $prefix.$inner;
+                            $messages[] = $prefix . $inner;
                         } else {
-                            $messages[] = $prefix.json_encode($err);
+                            $messages[] = $prefix . json_encode($err);
                         }
                     } else {
-                        $messages[] = $prefix.json_encode($err);
+                        $messages[] = $prefix . json_encode($err);
                     }
                 }
-                if (! empty($messages)) {
+                if (!empty($messages)) {
                     return implode('; ', $messages);
                 }
             }
