@@ -13,4 +13,5 @@ Artisan::command('inspire', function (): void {
 Schedule::command('integrations:sync')
     ->everyFifteenMinutes()
     ->withoutOverlapping(30)
+    ->runInBackground()
     ->appendOutputTo(storage_path('logs/integration-sync.log'));

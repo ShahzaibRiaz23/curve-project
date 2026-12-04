@@ -29,7 +29,7 @@ class GhlSyncService
         $url = "{$this->baseUrl}/contacts/?locationId={$this->locationId}&limit=1";
 
         try {
-            $response = Http::withHeaders($this->getHeaders())->get($url);
+            $response = $this->httpClient()->get($url);
 
             echo "Status Code: " . $response->status() . PHP_EOL;
 
@@ -71,25 +71,27 @@ class GhlSyncService
 
             if ($isUpdate) {
                 $url = "{$this->baseUrl}/contacts/{$patient->ghl_contact_id}";
-                $response = Http::withHeaders($this->getHeaders())->put($url, $payload);
+                $response = $this->httpClient()->put($url, $payload);
             } else {
                 $url = "{$this->baseUrl}/contacts/upsert";
                 $payload['tags'] = ['Curve Patient'];
-                $response = Http::withHeaders($this->getHeaders())->post($url, $payload);
+                $response = $this->httpClient()->post($url, $payload);
 
                 $duplicateContactId = (string) $response->json('meta.contactId', '');
                 if ($response->status() === 400 && $duplicateContactId !== '') {
-                    $existingResponse = Http::withHeaders($this->getHeaders())
+                    $existingResponse = $this->httpClient()
                         ->get("{$this->baseUrl}/contacts/{$duplicateContactId}");
                     $existingContact = $existingResponse->json('contact', []);
 
-                    if ($existingResponse->successful()
+                    if (
+                        $existingResponse->successful()
                         && is_array($existingContact)
-                        && $this->duplicateContactMatchesPatient($existingContact, $patient)) {
+                        && $this->duplicateContactMatchesPatient($existingContact, $patient)
+                    ) {
                         $patient->forceFill(['ghl_contact_id' => $duplicateContactId])->save();
                         $updatePayload = $this->patientPayload($patient, false);
                         $syncHash = $this->hashPayload($updatePayload);
-                        $response = Http::withHeaders($this->getHeaders())
+                        $response = $this->httpClient()
                             ->put("{$this->baseUrl}/contacts/{$duplicateContactId}", $updatePayload);
                     } else {
                         $duplicateContactConflict = true;
@@ -137,6 +139,22 @@ class GhlSyncService
             return false;
         }
 
+        // Filter: Sirf aaj aur future ki appointments sync karein; past appointments skip karein
+        if (!empty($appointment->start_time)) {
+            $timezone = $appointment->timezone ?: config('app.timezone', 'UTC');
+            $localStartTime = $appointment->start_time instanceof Carbon
+                ? $appointment->start_time->format('Y-m-d H:i:s')
+                : (string) $appointment->start_time;
+
+            $appointmentDate = Carbon::parse($localStartTime, $timezone);
+            $todayStart = Carbon::now($timezone)->startOfDay();
+
+            if ($appointmentDate->lt($todayStart)) {
+                Log::info("GHL appointment sync skipped past appointment {$appointment->id} (start_time: {$appointment->start_time}).");
+                return true;
+            }
+        }
+
         $patient = $appointment->patient ?? CurvePatient::where('curve_id', $appointment->curve_patient_id)->first();
 
         if (!$patient) {
@@ -153,16 +171,18 @@ class GhlSyncService
         $syncHash = $this->hashPayload($payload);
 
         if ($appointment->ghl_appointment_id && hash_equals((string) $appointment->ghl_sync_hash, $syncHash)) {
+            $this->syncOpportunityForAppointment($appointment, $patient);
+
             return true;
         }
 
         try {
             if (!empty($appointment->ghl_appointment_id)) {
                 $url = "{$this->baseUrl}/calendars/events/appointments/{$appointment->ghl_appointment_id}";
-                $response = Http::withHeaders($this->getCalendarHeaders())->put($url, $payload);
+                $response = $this->httpClient()->put($url, $payload);
             } else {
                 $url = "{$this->baseUrl}/calendars/events/appointments";
-                $response = Http::withHeaders($this->getCalendarHeaders())->post($url, $payload);
+                $response = $this->httpClient()->post($url, $payload);
             }
 
             if ($response->failed()) {
@@ -183,6 +203,8 @@ class GhlSyncService
                     'ghl_synced_at' => now(),
                     'ghl_sync_hash' => $syncHash,
                 ])->save();
+
+                $this->syncOpportunityForAppointment($appointment, $patient);
 
                 return true;
             }
@@ -252,9 +274,11 @@ class GhlSyncService
 
         $phone = trim((string) $patient->phone);
         $phoneDigits = preg_replace('/\D+/', '', $phone) ?? '';
-        if (preg_match('/^[+0-9().\-\s]+$/D', $phone) !== 1
+        if (
+            preg_match('/^[+0-9().\-\s]+$/D', $phone) !== 1
             || strlen($phoneDigits) < 7
-            || strlen($phoneDigits) > 15) {
+            || strlen($phoneDigits) > 15
+        ) {
             $phone = '';
         } elseif (substr($phone, 0, 1) === '+') {
             $phone = '+' . $phoneDigits;
@@ -278,14 +302,9 @@ class GhlSyncService
             $data = ['locationId' => $this->locationId] + $data;
         }
 
-        return array_filter($data, fn ($value) => $value !== null);
+        return array_filter($data, fn($value) => $value !== null);
     }
 
-    /**
-     * Only link a duplicate after verifying identity, never from a matching phone alone.
-     *
-     * @param  array<string, mixed>  $contact
-     */
     protected function duplicateContactMatchesPatient(array $contact, CurvePatient $patient): bool
     {
         $patientEmail = strtolower(trim((string) $patient->email));
@@ -330,6 +349,87 @@ class GhlSyncService
         ];
     }
 
+    protected function syncOpportunityForAppointment(CurveAppointment $appointment, CurvePatient $patient): void
+    {
+        if (empty($patient->ghl_contact_id)) {
+            return;
+        }
+
+        $pipelineId = (string) config('services.ghl.pipeline_id', '4Ka0TP76ee1AiaQIHp8a');
+        $stageId = (string) config('services.ghl.appointment_stage_id', 'd2e26dbd-cae2-4c01-8c28-77078b709666');
+
+        $patientName = trim("{$patient->first_name} {$patient->last_name}");
+        $opportunityName = $patientName !== ''
+            ? "{$patientName} - Appt #{$appointment->curve_id}"
+            : "Curve Appointment #{$appointment->curve_id}";
+
+        $updatePayload = [
+            'pipelineId' => $pipelineId,
+            'pipelineStageId' => $stageId,
+            'name' => $opportunityName,
+            'status' => 'open',
+        ];
+
+        $createPayload = $updatePayload + [
+            'locationId' => $this->locationId,
+            'contactId' => (string) $patient->ghl_contact_id,
+        ];
+
+        try {
+            $existingOpportunityId = $this->findExistingOpportunityId((string) $patient->ghl_contact_id, $pipelineId);
+
+            if ($existingOpportunityId) {
+                $response = $this->httpClient()
+                    ->put("{$this->baseUrl}/opportunities/{$existingOpportunityId}", $updatePayload);
+            } else {
+                $response = $this->httpClient()
+                    ->post("{$this->baseUrl}/opportunities/", $createPayload);
+
+                $existingIdFromError = (string) $response->json('meta.existingId', '');
+                if ($response->status() === 400 && $existingIdFromError !== '') {
+                    $response = $this->httpClient()
+                        ->put("{$this->baseUrl}/opportunities/{$existingIdFromError}", $updatePayload);
+                }
+            }
+
+            if ($response->failed()) {
+                Log::error("GHL opportunity sync failed for CurveAppointment {$appointment->id} with HTTP {$response->status()}.", [
+                    'response_body' => $response->body(),
+                ]);
+            }
+        } catch (Exception $e) {
+            Log::error("GHL opportunity sync exception for CurveAppointment {$appointment->id}: " . $e->getMessage());
+        }
+    }
+
+    protected function findExistingOpportunityId(string $contactId, string $pipelineId): ?string
+    {
+        $response = $this->httpClient()
+            ->get("{$this->baseUrl}/opportunities/search", [
+                'location_id' => $this->locationId,
+                'pipeline_id' => $pipelineId,
+                'contact_id' => $contactId,
+            ]);
+
+        if ($response->failed()) {
+            Log::warning("GHL opportunity search failed for contact {$contactId} with HTTP {$response->status()}.", [
+                'response_body' => $response->body(),
+            ]);
+
+            return null;
+        }
+
+        $opportunities = $response->json('opportunities', []);
+
+        if (!is_array($opportunities) || $opportunities === []) {
+            return null;
+        }
+
+        $firstId = $opportunities[0]['id'] ?? null;
+
+        return is_string($firstId) && $firstId !== '' ? $firstId : null;
+    }
+
     protected function ghlStatus(?string $status): string
     {
         $status = strtolower((string) $status);
@@ -350,23 +450,18 @@ class GhlSyncService
         return hash('sha256', json_encode($payload, JSON_THROW_ON_ERROR));
     }
 
-    protected function getHeaders(): array
+    /**
+     * Centralized HTTP client with 60s timeout and 3 retries (500ms delay) for resilience.
+     */
+    protected function httpClient()
     {
-        return [
-            'Authorization' => "Bearer {$this->accessToken}",
-            'Version' => '2021-07-28',
-            'Content-Type' => 'application/json',
-            'Accept' => 'application/json',
-        ];
-    }
-
-    protected function getCalendarHeaders(): array
-    {
-        return [
-            'Authorization' => "Bearer {$this->accessToken}",
-            'Version' => '2021-07-28',
-            'Content-Type' => 'application/json',
-            'Accept' => 'application/json',
-        ];
+        return Http::timeout(60)
+            ->retry(3, 500)
+            ->withHeaders([
+                'Authorization' => "Bearer {$this->accessToken}",
+                'Version' => '2021-07-28',
+                'Content-Type' => 'application/json',
+                'Accept' => 'application/json',
+            ]);
     }
 }
