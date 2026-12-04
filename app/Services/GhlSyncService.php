@@ -456,7 +456,11 @@ class GhlSyncService
     protected function httpClient()
     {
         return Http::timeout(60)
-            ->retry(3, 500)
+            ->retry(3, 500, function ($exception): bool {
+                return $exception instanceof \Illuminate\Http\Client\ConnectionException
+                    || ($exception instanceof \Illuminate\Http\Client\RequestException
+                        && $exception->response->serverError());
+            }, false)
             ->withHeaders([
                 'Authorization' => "Bearer {$this->accessToken}",
                 'Version' => '2021-07-28',

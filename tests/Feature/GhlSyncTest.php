@@ -35,7 +35,6 @@ class GhlSyncTest extends TestCase
                     'operatory_id' => 33,
                 ],
             ],
-            'services.ghl.sync_lookback_days' => 1,
             'services.ghl.sync_lookahead_days' => 7,
             'services.curve.api_base' => 'https://curve.test/v1',
             'services.curve.instance' => 'office',
@@ -132,6 +131,35 @@ class GhlSyncTest extends TestCase
             'ghl_appointment_status' => 'confirmed',
             'curve_patient_id' => 501,
         ]);
+    }
+
+    public function test_past_ghl_appointments_are_not_imported(): void
+    {
+        $pastStart = Carbon::now('America/Toronto')->subDay();
+        Http::fake(function (ClientRequest $request) use ($pastStart) {
+            if ((string) parse_url($request->url(), PHP_URL_PATH) === '/calendars/events') {
+                return Http::response([
+                    'events' => [[
+                        'id' => 'past-ghl-appointment',
+                        'calendarId' => 'calendar-1',
+                        'contactId' => 'ghl-contact-past',
+                        'startTime' => $pastStart->toIso8601String(),
+                        'endTime' => $pastStart->copy()->addMinutes(30)->toIso8601String(),
+                        'appointmentStatus' => 'confirmed',
+                    ]],
+                ]);
+            }
+
+            return Http::response([], 404);
+        });
+
+        $result = app(GhlSyncService::class)->syncAppointmentsFromGhl();
+
+        $this->assertSame(1, $result['fetched']);
+        $this->assertSame(1, $result['skipped']);
+        $this->assertSame([], $result['errors']);
+        Http::assertSentCount(1);
+        $this->assertDatabaseCount('curve_appointments', 0);
     }
 
     public function test_patient_changes_are_only_sent_to_ghl_when_sync_hash_changes(): void

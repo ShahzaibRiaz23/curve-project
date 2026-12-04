@@ -90,7 +90,7 @@ GHL appointments created in Curve also need a matching Curve clinic, provider/de
 GHL_CURVE_CALENDAR_MAP='{"your-ghl-calendar-id":{"clinic_id":123,"provider_id":456,"operatory_id":789}}'
 ```
 
-Do not use the example IDs; replace them with IDs from your Curve account. If an appointment calendar has no mapping, the sync reports an error instead of creating an appointment with invalid IDs. Contacts are imported into Curve only when attached to a GHL appointment. GHL appointment polling checks the previous 90 days and next 365 days by default; change `GHL_SYNC_LOOKBACK_DAYS` and `GHL_SYNC_LOOKAHEAD_DAYS` to adjust the window. Curve appointment imports start at `CURVE_APPOINTMENT_START_DATE` (default `2000-01-01 00:00:00`).
+Do not use the example IDs; replace them with IDs from your Curve account. If an appointment calendar has no mapping, the sync reports an error instead of creating an appointment with invalid IDs. Contacts are imported into Curve only when attached to a GHL appointment. GHL appointment polling imports appointments from the start of today in each appointment's timezone through the next 365 days; past appointments are skipped. Curve appointment imports start at `CURVE_APPOINTMENT_START_DATE` (default `2000-01-01 00:00:00`), and past appointments are skipped when pushing them to GHL.
 
 Protect the GHL webhook by setting `GHL_WEBHOOK_SECRET` and configuring the GHL webhook to send the same value in the `X-GHL-Webhook-Secret` header. The endpoint is `POST /api/webhooks/ghl`; it processes appointment events immediately, while scheduled polling provides a periodic reconciliation.
 

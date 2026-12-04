@@ -64,7 +64,6 @@ return [
         ))),
         'curve_calendar_map' => $ghlCurveCalendarMap,
         'webhook_secret' => env('GHL_WEBHOOK_SECRET'),
-        'sync_lookback_days' => (int) env('GHL_SYNC_LOOKBACK_DAYS', 90),
         'sync_lookahead_days' => (int) env('GHL_SYNC_LOOKAHEAD_DAYS', 365),
     ],
 

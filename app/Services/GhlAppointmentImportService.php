@@ -39,7 +39,9 @@ class GhlAppointmentImportService
             return $this->failedSummary('GHL location ID and access token must be configured.');
         }
 
-        $start = Carbon::now()->subDays(max(0, (int) config('services.ghl.sync_lookback_days', 90)))->startOfDay();
+        // Fetch a little earlier to account for calendars whose local timezone is ahead of UTC.
+        // Each event is then filtered against the start of its own local day before import.
+        $start = Carbon::now()->subDay()->startOfDay();
         $end = Carbon::now()->addDays(max(1, (int) config('services.ghl.sync_lookahead_days', 365)))->endOfDay();
         $summary = [
             'entity' => 'ghl_appointments',
@@ -130,6 +132,15 @@ class GhlAppointmentImportService
         $ghlAppointmentId = (string) ($event['id'] ?? $event['eventId'] ?? $event['appointmentId'] ?? '');
         if ($ghlAppointmentId === '') {
             throw new RuntimeException('GHL appointment is missing its appointment ID.');
+        }
+
+        $startValue = $event['startTime'] ?? $event['start_time'] ?? null;
+        if (is_string($startValue) && trim($startValue) !== '') {
+            $timezone = (string) ($event['timezone'] ?? 'America/Toronto');
+            $appointmentStart = Carbon::parse($startValue)->timezone($timezone);
+            if ($appointmentStart->lt(Carbon::now($timezone)->startOfDay())) {
+                return ['status' => 'skipped', 'reason' => 'Past GHL appointments are not imported'];
+            }
         }
 
         $appointment = CurveAppointment::where('ghl_appointment_id', $ghlAppointmentId)->first();
