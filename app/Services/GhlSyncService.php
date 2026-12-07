@@ -349,6 +349,90 @@ class GhlSyncService
         ];
     }
 
+    protected function resolveOpportunityMonetaryValue(CurveAppointment $appointment): float
+    {
+        $curveAppointmentId = trim((string) $appointment->curve_id);
+        if ($curveAppointmentId === '') {
+            return 0.0;
+        }
+
+        try {
+            $entries = $this->fetchLedgerEntriesForAppointment($appointment);
+            if ($entries === []) {
+                return 0.0;
+            }
+
+            $total = 0.0;
+            foreach ($entries as $entry) {
+                if (! is_array($entry)) {
+                    continue;
+                }
+
+                $entryAppointmentId = (string) (
+                    data_get($entry, 'appointment.id')
+                    ?? (is_string(data_get($entry, 'appointment.href'))
+                        ? basename((string) data_get($entry, 'appointment.href'))
+                        : '')
+                );
+
+                if ($entryAppointmentId !== $curveAppointmentId) {
+                    continue;
+                }
+
+                $rawAmount = data_get($entry, 'calculations.production')
+                    ?? data_get($entry, 'amount')
+                    ?? 0;
+
+                if (is_numeric($rawAmount)) {
+                    $total += (float) $rawAmount;
+                }
+            }
+
+            return round($total, 2);
+        } catch (Exception $e) {
+            Log::warning("Could not resolve ledger revenue for CurveAppointment {$appointment->id}: " . $e->getMessage());
+
+            return 0.0;
+        }
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    protected function fetchLedgerEntriesForAppointment(CurveAppointment $appointment): array
+    {
+        if (! class_exists(CurveAuth::class)) {
+            return [];
+        }
+
+        $timezone = $appointment->timezone ?: config('app.timezone', 'America/Toronto');
+        $baseDate = $appointment->start_time instanceof Carbon
+            ? $appointment->start_time->copy()->timezone($timezone)
+            : Carbon::parse((string) ($appointment->start_time ?: now()), $timezone);
+
+        $startDate = $baseDate->copy()->subDay()->format('Y-m-d');
+        $endDate = $baseDate->copy()->addDays(2)->format('Y-m-d');
+
+        $response = CurveAuth::get('/ledger_entry', [
+            'startDate' => $startDate,
+            'endDate' => $endDate,
+        ]);
+
+        if (! $response->successful()) {
+            Log::warning("Curve /ledger_entry returned HTTP {$response->status()} for appointment {$appointment->curve_id}.", [
+                'body' => $response->body(),
+            ]);
+
+            return [];
+        }
+
+        $data = $response->json();
+
+        return is_array($data) && isset($data['objects']) && is_array($data['objects'])
+            ? $data['objects']
+            : [];
+    }
+
     protected function syncOpportunityForAppointment(CurveAppointment $appointment, CurvePatient $patient): void
     {
         if (empty($patient->ghl_contact_id)) {
@@ -363,11 +447,14 @@ class GhlSyncService
             ? "{$patientName} - Appt #{$appointment->curve_id}"
             : "Curve Appointment #{$appointment->curve_id}";
 
+        $monetaryValue = $this->resolveOpportunityMonetaryValue($appointment);
+
         $updatePayload = [
             'pipelineId' => $pipelineId,
             'pipelineStageId' => $stageId,
             'name' => $opportunityName,
             'status' => 'open',
+            'monetaryValue' => $monetaryValue,
         ];
 
         $createPayload = $updatePayload + [
@@ -468,4 +555,4 @@ class GhlSyncService
                 'Accept' => 'application/json',
             ]);
     }
-}
+}   
