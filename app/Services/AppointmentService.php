@@ -58,25 +58,21 @@ class AppointmentService
             $status = $response->status();
             $errorMessage = $this->extractErrorMessage($response->json(), $response->reason());
 
-            if ($status === 405) {
-                Log::warning('Curve appointment PUT returned 405; updating local appointment record only.', [
-                    'curve_appointment_id' => (string) $curveAppointmentId,
-                    'error' => $errorMessage,
-                ]);
-
-                $appointmentData = array_merge(
-                    $existing ? $this->appointmentDataFromModel($existing) : [],
-                    $payload,
-                    [
-                        'id' => $curveAppointmentId,
-                        'appointmentStatus' => $data['appointmentStatus'] ?? $existing?->status ?? 'Active',
-                    ]
-                );
-
-                return $this->saveAppointmentToDatabase($appointmentData);
+            if ($status !== 405) {
+                throw new RuntimeException("Curve API appointment update failed with HTTP {$status}: {$errorMessage}");
             }
 
-            throw new RuntimeException("Curve API appointment update failed with HTTP {$status}: {$errorMessage}");
+            // Curve does not allow this PUT; keep the local fallback without logging per record.
+            $appointmentData = array_merge(
+                $existing ? $this->appointmentDataFromModel($existing) : [],
+                $payload,
+                [
+                    'id' => $curveAppointmentId,
+                    'appointmentStatus' => $data['appointmentStatus'] ?? $existing?->status ?? 'Active',
+                ]
+            );
+
+            return $this->saveAppointmentToDatabase($appointmentData);
         }
 
         $responseData = $response->json();

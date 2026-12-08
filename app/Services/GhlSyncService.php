@@ -6,7 +6,8 @@ namespace App\Services;
 
 use App\Models\CurveAppointment;
 use App\Models\CurvePatient;
-use Exception;
+use Throwable;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
@@ -38,7 +39,7 @@ class GhlSyncService
             } else {
                 echo "ERROR: " . $response->body() . PHP_EOL;
             }
-        } catch (Exception $e) {
+        } catch (Throwable $e) {
             echo "EXCEPTION: " . $e->getMessage() . PHP_EOL;
         }
     }
@@ -125,13 +126,24 @@ class GhlSyncService
             }
 
             return false;
-        } catch (Exception $e) {
+        } catch (Throwable $e) {
             Log::error("GHL patient sync exception for CurvePatient {$patient->id}: " . $e->getMessage());
             return false;
         }
     }
 
     public function syncAppointmentToGhl(CurveAppointment $appointment, string $calendarId): bool
+    {
+        try {
+            return $this->syncAppointmentToGhlInternal($appointment, $calendarId);
+        } catch (Throwable $e) {
+            Log::error("GHL appointment sync exception for CurveAppointment {$appointment->id}: ".$e->getMessage());
+
+            return false;
+        }
+    }
+
+    protected function syncAppointmentToGhlInternal(CurveAppointment $appointment, string $calendarId): bool
     {
         if ($this->accessToken === '' || $this->locationId === '' || $calendarId === '') {
             Log::error("GHL appointment sync configuration is incomplete for CurveAppointment {$appointment->id}.");
@@ -167,7 +179,12 @@ class GhlSyncService
             return false;
         }
 
-        $payload = $this->appointmentPayload($appointment, $patient, $calendarId);
+        $payload = $this->appointmentPayload(
+            $appointment,
+            $patient,
+            $calendarId,
+            empty($appointment->ghl_appointment_id)
+        );
         $syncHash = $this->hashPayload($payload);
 
         if ($appointment->ghl_appointment_id && hash_equals((string) $appointment->ghl_sync_hash, $syncHash)) {
@@ -210,7 +227,7 @@ class GhlSyncService
             }
 
             return false;
-        } catch (Exception $e) {
+        } catch (Throwable $e) {
             Log::error("GHL appointment sync exception for CurveAppointment {$appointment->id}: " . $e->getMessage());
             return false;
         }
@@ -328,7 +345,12 @@ class GhlSyncService
             && $patientLastName === $contactLastName;
     }
 
-    protected function appointmentPayload(CurveAppointment $appointment, CurvePatient $patient, string $calendarId): array
+    protected function appointmentPayload(
+        CurveAppointment $appointment,
+        CurvePatient $patient,
+        string $calendarId,
+        bool $forCreate = true
+    ): array
     {
         $timezone = $appointment->timezone ?: 'America/Toronto';
         $localStartTime = $appointment->start_time instanceof Carbon
@@ -337,19 +359,24 @@ class GhlSyncService
         $startTime = Carbon::parse($localStartTime, $timezone);
         $endTime = $startTime->copy()->addMinutes((int) ($appointment->length_minutes ?: 30));
 
-        return [
+        $payload = [
             'calendarId' => $calendarId,
-            'locationId' => $this->locationId,
-            'contactId' => $patient->ghl_contact_id,
             'startTime' => $startTime->toIso8601String(),
             'endTime' => $endTime->toIso8601String(),
             'title' => "Curve Appointment #{$appointment->curve_id}",
             'appointmentStatus' => $this->ghlStatus($appointment->status),
             'ignoreFreeSlotValidation' => true,
         ];
+
+        if ($forCreate) {
+            $payload['locationId'] = $this->locationId;
+            $payload['contactId'] = $patient->ghl_contact_id;
+        }
+
+        return $payload;
     }
 
-    protected function resolveOpportunityMonetaryValue(CurveAppointment $appointment): float
+    protected function resolveOpportunityMonetaryValue(CurveAppointment $appointment): ?float
     {
         $curveAppointmentId = trim((string) $appointment->curve_id);
         if ($curveAppointmentId === '') {
@@ -358,6 +385,10 @@ class GhlSyncService
 
         try {
             $entries = $this->fetchLedgerEntriesForAppointment($appointment);
+            if ($entries === null) {
+                return null;
+            }
+
             if ($entries === []) {
                 return 0.0;
             }
@@ -372,7 +403,10 @@ class GhlSyncService
                     data_get($entry, 'appointment.id')
                     ?? (is_string(data_get($entry, 'appointment.href'))
                         ? basename((string) data_get($entry, 'appointment.href'))
-                        : '')
+                        : null)
+                    ?? data_get($entry, 'appointmentId')
+                    ?? data_get($entry, 'appointment_id')
+                    ?? ''
                 );
 
                 if ($entryAppointmentId !== $curveAppointmentId) {
@@ -389,29 +423,72 @@ class GhlSyncService
             }
 
             return round($total, 2);
-        } catch (Exception $e) {
-            Log::warning("Could not resolve ledger revenue for CurveAppointment {$appointment->id}: " . $e->getMessage());
+        } catch (Throwable $e) {
+            $onceKey = 'curve_ledger_exception_'.sha1($e::class.'|'.$e->getMessage());
+            if (Cache::add($onceKey, true, now()->addHour())) {
+                Log::debug("Could not resolve ledger revenue for CurveAppointment {$appointment->id}: " . $e->getMessage());
+            }
 
-            return 0.0;
+            return null;
         }
     }
 
     /**
-     * @return array<int, array<string, mixed>>
+     * @return array<int, array<string, mixed>>|null Null means Curve returned an error.
      */
-    protected function fetchLedgerEntriesForAppointment(CurveAppointment $appointment): array
+    protected function fetchLedgerEntriesForAppointment(CurveAppointment $appointment): ?array
     {
         if (! class_exists(CurveAuth::class)) {
-            return [];
+            return null;
         }
 
         $timezone = $appointment->timezone ?: config('app.timezone', 'America/Toronto');
         $baseDate = $appointment->start_time instanceof Carbon
             ? $appointment->start_time->copy()->timezone($timezone)
             : Carbon::parse((string) ($appointment->start_time ?: now()), $timezone);
+        $appointmentDate = $baseDate->copy()->startOfDay();
 
-        $startDate = $baseDate->copy()->subDay()->format('Y-m-d');
-        $endDate = $baseDate->copy()->addDays(2)->format('Y-m-d');
+        // Use Curve's own HTTP Date clock so local timezone/clock skew cannot
+        // push endDate into Curve's future. Without that clock, skip ledger sync.
+        $curveNow = CurveAuth::serverNow();
+        if (! $curveNow) {
+            if (Cache::add('curve_server_clock_unavailable', true, now()->addHour())) {
+                Log::warning('Curve server Date header unavailable; skipping ledger lookup until Curve time can be read.');
+            }
+
+            return null;
+        }
+
+        $latestEndDate = $curveNow
+            ->copy()
+            ->setTimezone($timezone)
+            ->startOfDay()
+            ->subDay();
+
+        // Future/recent appointments cannot have a safe ledger window yet.
+        if ($appointmentDate->gte($latestEndDate)) {
+            return [];
+        }
+
+        $startDateCarbon = $appointmentDate->copy()->subDay();
+        $endDateCarbon = $appointmentDate->copy()->addDays(2);
+        if ($endDateCarbon->gt($latestEndDate)) {
+            $endDateCarbon = $latestEndDate->copy();
+        }
+
+        // Never send an invalid or empty date range to Curve.
+        if ($startDateCarbon->gte($endDateCarbon)) {
+            return [];
+        }
+
+        $startDate = $startDateCarbon->format('Y-m-d');
+        $endDate = $endDateCarbon->format('Y-m-d');
+
+        $cacheKey = 'curve_ledger_entries_'.sha1($startDate.'|'.$endDate);
+        $cachedEntries = Cache::get($cacheKey);
+        if (is_array($cachedEntries)) {
+            return $cachedEntries;
+        }
 
         $response = CurveAuth::get('/ledger_entry', [
             'startDate' => $startDate,
@@ -419,18 +496,27 @@ class GhlSyncService
         ]);
 
         if (! $response->successful()) {
-            Log::warning("Curve /ledger_entry returned HTTP {$response->status()} for appointment {$appointment->curve_id}.", [
-                'body' => $response->body(),
-            ]);
+            $body = $response->body();
+            $onceKey = 'curve_ledger_error_'.sha1($response->status().'|'.$body);
+            if (Cache::add($onceKey, true, now()->addHour())) {
+                Log::warning("Curve /ledger_entry returned HTTP {$response->status()} for appointment {$appointment->curve_id}.", [
+                    'startDate' => $startDate,
+                    'endDate' => $endDate,
+                    'body' => $body,
+                ]);
+            }
 
-            return [];
+            return null;
         }
 
         $data = $response->json();
 
-        return is_array($data) && isset($data['objects']) && is_array($data['objects'])
+        $entries = is_array($data) && isset($data['objects']) && is_array($data['objects'])
             ? $data['objects']
             : [];
+        Cache::put($cacheKey, $entries, now()->addMinutes(30));
+
+        return $entries;
     }
 
     protected function syncOpportunityForAppointment(CurveAppointment $appointment, CurvePatient $patient): void
@@ -448,6 +534,9 @@ class GhlSyncService
             : "Curve Appointment #{$appointment->curve_id}";
 
         $monetaryValue = $this->resolveOpportunityMonetaryValue($appointment);
+        if ($monetaryValue === null) {
+            return;
+        }
 
         $updatePayload = [
             'pipelineId' => $pipelineId,
@@ -461,6 +550,12 @@ class GhlSyncService
             'locationId' => $this->locationId,
             'contactId' => (string) $patient->ghl_contact_id,
         ];
+
+        $opportunityHash = $this->hashPayload($createPayload);
+        $savedOpportunityHash = (string) ($appointment->ghl_opportunity_sync_hash ?? '');
+        if ($savedOpportunityHash !== '' && hash_equals($savedOpportunityHash, $opportunityHash)) {
+            return;
+        }
 
         try {
             $existingOpportunityId = $this->findExistingOpportunityId((string) $patient->ghl_contact_id, $pipelineId);
@@ -483,8 +578,14 @@ class GhlSyncService
                 Log::error("GHL opportunity sync failed for CurveAppointment {$appointment->id} with HTTP {$response->status()}.", [
                     'response_body' => $response->body(),
                 ]);
+
+                return;
             }
-        } catch (Exception $e) {
+
+            $appointment->forceFill([
+                'ghl_opportunity_sync_hash' => $opportunityHash,
+            ])->save();
+        } catch (Throwable $e) {
             Log::error("GHL opportunity sync exception for CurveAppointment {$appointment->id}: " . $e->getMessage());
         }
     }
@@ -493,17 +594,13 @@ class GhlSyncService
     {
         $response = $this->httpClient()
             ->get("{$this->baseUrl}/opportunities/search", [
-                'location_id' => $this->locationId,
-                'pipeline_id' => $pipelineId,
-                'contact_id' => $contactId,
+                'locationId' => $this->locationId,
+                'pipelineId' => $pipelineId,
+                'contactId' => $contactId,
             ]);
 
         if ($response->failed()) {
-            Log::warning("GHL opportunity search failed for contact {$contactId} with HTTP {$response->status()}.", [
-                'response_body' => $response->body(),
-            ]);
-
-            return null;
+            throw new \RuntimeException("GHL opportunity search failed with HTTP {$response->status()}: {$response->body()}");
         }
 
         $opportunities = $response->json('opportunities', []);
@@ -550,9 +647,9 @@ class GhlSyncService
             }, false)
             ->withHeaders([
                 'Authorization' => "Bearer {$this->accessToken}",
-                'Version' => '2021-07-28',
+                'Version' => 'v3',
                 'Content-Type' => 'application/json',
                 'Accept' => 'application/json',
             ]);
     }
-}   
+}

@@ -172,15 +172,10 @@ class PatientService
                 $status = $response->status();
                 $errorMessage = $this->extractErrorMessage($response->json(), $response->reason());
 
-                if ($status === 405) {
-                    Log::warning('Curve patient PUT returned 405; updating local patient attributes only.', [
-                        'curve_patient_id' => $patient->curve_id,
-                        'ghl_contact_id' => $ghlContactId,
-                        'error' => $errorMessage,
-                    ]);
-                } else {
+                if ($status !== 405) {
                     throw new RuntimeException("Curve API patient update failed with HTTP {$status}: {$errorMessage}");
                 }
+                // Curve does not allow this PUT; keep the local fallback without logging per record.
             } else {
                 $responseData = $response->json();
                 $updatedPatient = $responseData['patient'] ?? $responseData;

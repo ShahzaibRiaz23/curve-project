@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Services;
 
 use RuntimeException;
+use Illuminate\Support\Carbon;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Cache;
@@ -13,6 +14,7 @@ use Illuminate\Http\Client\PendingRequest;
 class CurveAuth
 {
     protected const CACHE_KEY = 'curve_access_token';
+    protected const SERVER_CLOCK_CACHE_KEY = 'curve_api_server_clock_reference';
 
     /**
      * Get a valid access token.
@@ -62,6 +64,42 @@ class CurveAuth
         Cache::forget(self::CACHE_KEY);
     }
 
+    /** Return Curve's clock from a recent API Date header, refreshing it once if needed. */
+    public static function serverNow(): ?Carbon
+    {
+        $reference = Cache::get(self::SERVER_CLOCK_CACHE_KEY);
+        if (! is_array($reference) || ! isset($reference['server'], $reference['captured'])) {
+            // /clinic is an existing read endpoint and has no date-range inputs.
+            self::get('/clinic');
+            $reference = Cache::get(self::SERVER_CLOCK_CACHE_KEY);
+        }
+
+        if (! is_array($reference) || ! isset($reference['server'], $reference['captured'])) {
+            return null;
+        }
+
+        $elapsed = max(0, Carbon::now('UTC')->timestamp - (int) $reference['captured']);
+
+        return Carbon::createFromTimestampUTC((int) $reference['server'])->addSeconds($elapsed);
+    }
+
+    protected static function captureServerClock(Response $response): void
+    {
+        $date = $response->header('Date');
+        if (! is_string($date) || trim($date) === '') {
+            return;
+        }
+
+        try {
+            Cache::put(self::SERVER_CLOCK_CACHE_KEY, [
+                'server' => Carbon::parse($date, 'UTC')->timestamp,
+                'captured' => Carbon::now('UTC')->timestamp,
+            ], now()->addHours(24));
+        } catch (\Throwable) {
+            // A malformed or absent Date header should not affect API requests.
+        }
+    }
+
     /** https://api.curvehero.com/v1/{instance} */
     public static function baseUrl(): string
     {
@@ -92,6 +130,7 @@ class CurveAuth
         while (true) {
             $attempts++;
             $res = self::http()->get($url, $query);
+            self::captureServerClock($res);
 
             if ($res->status() === 401 && ! $refreshed) {
                 self::forgetToken();
