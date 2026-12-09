@@ -4,13 +4,16 @@ declare(strict_types=1);
 
 namespace App\Services;
 
-use Throwable;
-use RuntimeException;
-use App\Models\CurvePatient;
-use Illuminate\Support\Carbon;
 use App\Models\CurveAppointment;
-use Illuminate\Support\Facades\Log;
+use App\Models\CurvePatient;
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Http\Client\RequestException;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
+use RuntimeException;
+use Throwable;
 
 class GhlAppointmentImportService
 {
@@ -23,11 +26,6 @@ class GhlAppointmentImportService
         protected AppointmentService $appointmentService
     ) {}
 
-    /**
-     * Pull GHL appointments in the configured rolling window into Curve and the local database.
-     *
-     * @return array{entity: string, fetched: int, created: int, updated: int, skipped: int, errors: array<int, array{id: mixed, message: string}>}
-     */
     public function syncAppointments(): array
     {
         $calendarIds = $this->calendarIds();
@@ -39,8 +37,6 @@ class GhlAppointmentImportService
             return $this->failedSummary('GHL location ID and access token must be configured.');
         }
 
-        // Fetch a little earlier to account for calendars whose local timezone is ahead of UTC.
-        // Each event is then filtered against the start of its own local day before import.
         $start = Carbon::now()->subDay()->startOfDay();
         $end = Carbon::now()->addDays(max(1, (int) config('services.ghl.sync_lookahead_days', 365)))->endOfDay();
         $summary = [
@@ -54,8 +50,7 @@ class GhlAppointmentImportService
 
         foreach ($calendarIds as $calendarId) {
             try {
-                $response = Http::withHeaders($this->headers())
-                    ->timeout(30)
+                $response = $this->httpClient()
                     ->get(rtrim((string) config('services.ghl.base_url'), '/').'/calendars/events', [
                         'locationId' => config('services.ghl.location_id'),
                         'calendarId' => $calendarId,
@@ -101,12 +96,6 @@ class GhlAppointmentImportService
         return $summary;
     }
 
-    /**
-     * Handle a GHL appointment webhook using the same import path as scheduled polling.
-     *
-     * @param  array<string, mixed>  $payload
-     * @return array<string, mixed>
-     */
     public function handleWebhookPayload(array $payload): array
     {
         $eventType = (string) ($payload['type'] ?? $payload['event'] ?? $payload['eventType'] ?? '');
@@ -123,10 +112,6 @@ class GhlAppointmentImportService
         return $this->syncAppointmentToCurve($data, $eventType);
     }
 
-    /**
-     * @param  array<string, mixed>  $event
-     * @return array{status: string, appointment_id?: int, ghl_appointment_id?: string, reason?: string}
-     */
     protected function syncAppointmentToCurve(array $event, string $eventType): array
     {
         $ghlAppointmentId = (string) ($event['id'] ?? $event['eventId'] ?? $event['appointmentId'] ?? '');
@@ -221,11 +206,18 @@ class GhlAppointmentImportService
 
         $startTime = Carbon::parse($startValue)->timezone($timezone);
         $endValue = $event['endTime'] ?? $event['end_time'] ?? null;
-        $length = is_string($endValue) && strlen(trim($endValue)) > 0
-            ? (int) $startTime->diffInMinutes(Carbon::parse($endValue)->timezone($timezone), false)
-            : (int) ($appointment->length_minutes ?? 30);
+        if (is_string($endValue) && strlen(trim($endValue)) > 0) {
+            $endTime = Carbon::parse($endValue)->timezone($timezone);
+            if ($endTime->lte($startTime)) {
+                throw new RuntimeException('GHL appointment endTime must be later than startTime.');
+            }
+            $length = (int) $startTime->diffInMinutes($endTime);
+        } else {
+            $length = (int) ($appointment->length_minutes ?? 30);
+        }
+
         if ($length <= 0) {
-            throw new RuntimeException('GHL appointment endTime must be later than startTime.');
+            throw new RuntimeException('GHL appointment duration must be greater than zero.');
         }
 
         $clinicId = $mapping['clinic_id'] ?? $appointment?->curve_clinic_id;
@@ -282,17 +274,13 @@ class GhlAppointmentImportService
         ];
     }
 
-    /**
-     * @return array<string, mixed>
-     */
     protected function fetchContact(string $contactId): array
     {
         if (isset($this->contactCache[$contactId])) {
             return $this->contactCache[$contactId];
         }
 
-        $response = Http::withHeaders($this->headers())
-            ->timeout(30)
+        $response = $this->httpClient()
             ->get(rtrim((string) config('services.ghl.base_url'), '/').'/contacts/'.rawurlencode($contactId));
 
         if ($response->failed()) {
@@ -309,9 +297,6 @@ class GhlAppointmentImportService
         return $contact;
     }
 
-    /**
-     * @return array{clinic_id?: int, provider_id?: int, operatory_id?: int}
-     */
     protected function curveMapping(string $calendarId): array
     {
         $mappings = (array) config('services.ghl.curve_calendar_map', []);
@@ -320,9 +305,6 @@ class GhlAppointmentImportService
         return is_array($mapping) ? $mapping : [];
     }
 
-    /**
-     * @return array<int, string>
-     */
     protected function calendarIds(): array
     {
         $ids = (array) config('services.ghl.calendar_ids', []);
@@ -345,9 +327,25 @@ class GhlAppointmentImportService
         };
     }
 
-    /**
-     * @return array<string, string>
-     */
+    protected function httpClient(): PendingRequest
+    {
+        return Http::timeout(30)
+            ->retry(3, 500, function (Throwable $exception): bool {
+                if ($exception instanceof ConnectionException) {
+                    return true;
+                }
+
+                if ($exception instanceof RequestException) {
+                    $status = $exception->response->status();
+
+                    return $status === 429 || $exception->response->serverError();
+                }
+
+                return false;
+            }, false)
+            ->withHeaders($this->headers());
+    }
+
     protected function headers(): array
     {
         return [
@@ -358,9 +356,6 @@ class GhlAppointmentImportService
         ];
     }
 
-    /**
-     * @return array{entity: string, fetched: int, created: int, updated: int, skipped: int, errors: array<int, array{id: mixed, message: string}>}
-     */
     protected function failedSummary(string $message): array
     {
         return [

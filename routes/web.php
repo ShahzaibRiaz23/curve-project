@@ -5,10 +5,12 @@ declare(strict_types=1);
 use Illuminate\Support\Facades\Route;
 use App\Http\Middleware\VerifyCurveSyncKey;
 use App\Http\Controllers\CurveSyncController;
+use App\Http\Controllers\SyncDashboardController;
 use App\Http\Controllers\TestAppointmentSyncController;
 
-// route return hello world arrow function
-Route::get('/', fn () => 'Hello World')->name('home');
+Route::get('/', [SyncDashboardController::class, 'index'])->name('home');
+Route::get('/dashboard', [SyncDashboardController::class, 'index'])->name('dashboard');
+Route::post('/dashboard/sync', [SyncDashboardController::class, 'sync'])->name('dashboard.sync');
 
 Route::prefix('curve/sync')->middleware(['throttle:10,1', VerifyCurveSyncKey::class])->group(function () {
     Route::post('all', [CurveSyncController::class, 'all']);

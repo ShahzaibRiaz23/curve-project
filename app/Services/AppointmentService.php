@@ -37,7 +37,11 @@ class AppointmentService
             throw new RuntimeException('Curve API appointment creation succeeded but no appointment ID was returned.');
         }
 
+        $clinicId = $this->resolveClinicId($data);
         $appointmentData = array_merge($payload, $appointmentData);
+        if ($clinicId !== null && ! isset($appointmentData['clinicId'])) {
+            $appointmentData['clinicId'] = $clinicId;
+        }
 
         return $this->saveAppointmentToDatabase($appointmentData);
     }
@@ -51,6 +55,7 @@ class AppointmentService
     {
         $payload = $this->formatAppointmentPayload($data);
         $existing = CurveAppointment::where('curve_id', (string) $curveAppointmentId)->first();
+        $clinicId = $this->resolveClinicId($data) ?? $existing?->curve_clinic_id;
 
         $response = CurveAuth::put("/appointment/{$curveAppointmentId}", $payload);
 
@@ -68,6 +73,7 @@ class AppointmentService
                 $payload,
                 [
                     'id' => $curveAppointmentId,
+                    'clinicId' => $clinicId,
                     'appointmentStatus' => $data['appointmentStatus'] ?? $existing?->status ?? 'Active',
                 ]
             );
@@ -89,6 +95,9 @@ class AppointmentService
             $payload,
             $appointmentData
         );
+        if ($clinicId !== null && ! isset($appointmentData['clinicId'])) {
+            $appointmentData['clinicId'] = $clinicId;
+        }
 
         return $this->saveAppointmentToDatabase($appointmentData);
     }
@@ -268,6 +277,18 @@ class AppointmentService
     }
 
     /**
+     * Resolve clinic ID for local database persistence without sending clinicId to Curve appointment API.
+     *
+     * @param  array<string, mixed>  $data
+     */
+    protected function resolveClinicId(array $data): ?int
+    {
+        $value = $data['clinicId'] ?? $data['clinic_id'] ?? null;
+
+        return $value !== null && $value !== '' ? (int) $value : null;
+    }
+
+    /**
      * Format payload for Curve Dental appointment API.
      *
      * @param  array<string, mixed>  $data
@@ -284,7 +305,7 @@ class AppointmentService
             $formattedStartTime = Carbon::now()->format('Y-m-d H:i:s');
         }
 
-        return [
+        $payload = [
             'appointmentTags' => array_values(array_map('intval', (array) ($data['appointmentTags'] ?? $data['tag_ids'] ?? []))),
             'operatoryId' => (int) ($data['operatoryId'] ?? $data['operatory_id'] ?? 0),
             'patientId' => (int) ($data['patientId'] ?? $data['patient_id'] ?? 0),
@@ -292,6 +313,8 @@ class AppointmentService
             'startTime' => $formattedStartTime,
             'length' => (int) ($data['length'] ?? $data['length_minutes'] ?? 30),
         ];
+
+        return array_filter($payload, fn ($value) => $value !== null);
     }
 
     /**

@@ -131,6 +131,11 @@ class GhlSyncTest extends TestCase
             'ghl_appointment_status' => 'confirmed',
             'curve_patient_id' => 501,
         ]);
+        Http::assertSent(fn (ClientRequest $request): bool =>
+            $request->method() === 'POST'
+            && str_ends_with((string) parse_url($request->url(), PHP_URL_PATH), '/appointment')
+            && (int) ($request->data()['clinicId'] ?? 0) === 11
+        );
     }
 
     public function test_past_ghl_appointments_are_not_imported(): void

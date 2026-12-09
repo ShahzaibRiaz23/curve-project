@@ -30,6 +30,7 @@ class GhlWebhookController extends Controller
         } catch (Throwable $e) {
             Log::error('GHL webhook handling failed.', [
                 'exception' => $e::class,
+                'message' => $e->getMessage(),
                 'event_type' => $payload['type'] ?? $payload['event'] ?? null,
             ]);
 

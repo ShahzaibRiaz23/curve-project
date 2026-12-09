@@ -4,23 +4,45 @@ declare(strict_types=1);
 
 namespace App\Console\Commands;
 
-use Illuminate\Console\Command;
-use App\Services\GhlSyncService;
 use App\Services\CurveSyncService;
+use App\Services\GhlSyncService;
+use Illuminate\Console\Command;
 
 class IntegrationSyncCommand extends Command
 {
-    protected $signature = 'integrations:sync';
+    protected $signature = 'integrations:sync {--only= : Run only one section (patients, appointments, ghl_appointments)} {--limit= : Limit number of items if supported}';
 
     protected $description = 'Synchronize Curve Dental and GoHighLevel appointments and patients';
 
     public function handle(CurveSyncService $curveSyncService, GhlSyncService $ghlSyncService): int
     {
-        $summaries = [
-            $curveSyncService->syncPatients(),
-            $curveSyncService->syncAppointments(),
-            $ghlSyncService->syncAppointmentsFromGhl(),
-        ];
+        $only = strtolower(trim((string) $this->option('only')));
+        $limitOption = $this->option('limit');
+        $limit = ($limitOption !== null && $limitOption !== '' && is_numeric($limitOption))
+            ? max(1, (int) $limitOption)
+            : null;
+
+        $validOnly = ['', 'patients', 'appointments', 'ghl_appointments'];
+        if (!in_array($only, $validOnly, true)) {
+            $this->error("Invalid --only value [{$only}]. Allowed: patients, appointments, ghl_appointments.");
+
+            return self::FAILURE;
+        }
+
+        $summaries = [];
+
+        if ($only === '' || $only === 'patients') {
+            $summaries[] = $this->runSyncMethod($curveSyncService, 'syncPatients', $limit);
+        }
+
+        if ($only === '' || $only === 'appointments') {
+            $summaries[] = $this->runSyncMethod($curveSyncService, 'syncAppointments', $limit);
+        }
+
+        if ($only === '' || $only === 'ghl_appointments') {
+            $summaries[] = $this->runSyncMethod($ghlSyncService, 'syncAppointmentsFromGhl', $limit);
+        }
+
         $hasErrors = false;
 
         foreach ($summaries as $summary) {
@@ -43,11 +65,23 @@ class IntegrationSyncCommand extends Command
 
             foreach ($errors as $error) {
                 $message = is_array($error) ? (string) ($error['message'] ?? json_encode($error)) : (string) $error;
-                $id = is_array($error) && ! empty($error['id']) ? "[ID: {$error['id']}] " : '';
+                $id = is_array($error) && !empty($error['id']) ? "[ID: {$error['id']}] " : '';
                 $this->error("  - {$id}{$message}");
             }
         }
 
         return $hasErrors ? self::FAILURE : self::SUCCESS;
+    }
+
+    protected function runSyncMethod(object $service, string $method, ?int $limit): array
+    {
+        if ($limit !== null && method_exists($service, $method)) {
+            $reflection = new \ReflectionMethod($service, $method);
+            if ($reflection->getNumberOfParameters() >= 1) {
+                return (array) $service->{$method}($limit);
+            }
+        }
+
+        return (array) $service->{$method}();
     }
 }

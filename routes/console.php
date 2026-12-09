@@ -10,8 +10,9 @@ Artisan::command('inspire', function (): void {
     $this->comment(Inspiring::quote());
 })->purpose('Display an inspiring quote')->hourly();
 
-Schedule::command('integrations:sync')
+Schedule::command('integrations:sync -v')
     ->everyFifteenMinutes()
+    ->onOneServer()
     ->withoutOverlapping(30)
     ->runInBackground()
     ->appendOutputTo(storage_path('logs/integration-sync.log'));

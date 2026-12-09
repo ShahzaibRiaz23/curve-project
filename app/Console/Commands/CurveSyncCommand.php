@@ -4,28 +4,15 @@ declare(strict_types=1);
 
 namespace App\Console\Commands;
 
-use Illuminate\Console\Command;
 use App\Services\CurveSyncService;
+use Illuminate\Console\Command;
 
 class CurveSyncCommand extends Command
 {
-    /**
-     * The name and signature of the console command.
-     *
-     * @var string
-     */
     protected $signature = 'curve:sync {entity=all : The entity to sync (all, clinics, operatories, providers, tags, patients, appointments, patients-appointments)}';
 
-    /**
-     * The console command description.
-     *
-     * @var string
-     */
     protected $description = 'Sync reference data from Curve Dental API';
 
-    /**
-     * Execute the console command.
-     */
     public function handle(CurveSyncService $service): int
     {
         $entity = strtolower((string) $this->argument('entity'));
@@ -43,13 +30,12 @@ class CurveSyncCommand extends Command
             'patients-appointments',
         ];
 
-        if (! in_array($entity, $validEntities, true)) {
+        if (!in_array($entity, $validEntities, true)) {
             $this->error("Invalid entity [{$entity}]. Valid options are: all, clinics, operatories, providers, tags, patients, appointments, patients-appointments.");
 
             return self::FAILURE;
         }
 
-        /** @var array<int|string, array> $summaries */
         $summaries = match ($entity) {
             'all' => $service->syncAll(),
             'clinics' => [$service->syncClinics()],
@@ -96,7 +82,7 @@ class CurveSyncCommand extends Command
             if ($errorCount > 0) {
                 foreach ($errors as $error) {
                     $msg = is_array($error) ? ($error['message'] ?? json_encode($error)) : (string) $error;
-                    $idStr = is_array($error) && ! empty($error['id']) ? "[ID: {$error['id']}] " : '';
+                    $idStr = is_array($error) && !empty($error['id']) ? "[ID: {$error['id']}] " : '';
                     $this->error("  - {$idStr}{$msg}");
                 }
             }
