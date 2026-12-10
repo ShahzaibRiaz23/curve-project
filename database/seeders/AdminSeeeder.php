@@ -4,26 +4,28 @@ declare(strict_types=1);
 
 namespace Database\Seeders;
 
-use App\Models\Admin;
 use Illuminate\Database\Seeder;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
 
 class AdminSeeeder extends Seeder
 {
-    /**
-     * Run the database seeds.
-     */
     public function run(): void
     {
-        Admin::query()->create([
-            'first_name' => 'Murad',
-            'last_name' => 'Ali',
-            'address' => 'Office # 13, 3rd Floor, Shamasabad, Murree Road, Rawalpindi',
-            'phone' => '0348-8957943',
-            'username' => 'softwareflare',
-            'email' => 'admin@softwareflare.com',
-            'password' => bcrypt('123456'),
-        ])->assignRole('administrator');
+        $existing = DB::table('admins')->where('username', 'softwareflare')->first();
 
-        Admin::factory()->count(25)->create();
+        DB::table('admins')->updateOrInsert(
+            ['username' => 'softwareflare'],
+            [
+                'first_name' => 'Murad',
+                'last_name' => 'Ali',
+                'address' => 'Office # 13, 3rd Floor, Shamasabad, Murree Road, Rawalpindi',
+                'phone' => '0348-8957943',
+                'email' => 'admin@softwareflare.com',
+                'password' => $existing->password ?? Hash::make('password123'),
+                'updated_at' => now(),
+                'created_at' => $existing->created_at ?? now(),
+            ]
+        );
     }
 }

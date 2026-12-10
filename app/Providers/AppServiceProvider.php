@@ -1,30 +1,34 @@
 <?php
 
-declare(strict_types=1);
-
 namespace App\Providers;
 
-use Override;
-use App\Models\Setting;
-use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\Schema;
+use App\Models\CurveAppointment;
+use App\Models\CurveOperatory;
+use App\Models\CurvePatient;
+use Illuminate\Support\Facades\View;
 use Illuminate\Support\ServiceProvider;
 
 class AppServiceProvider extends ServiceProvider
 {
-    /**
-     * Register any application services.
-     */
-    #[Override]
-    public function register() : void
+    public function register(): void
     {
+        //
     }
 
-    /**
-     * Bootstrap any application services.
-     */
-    public function boot() : void
+    public function boot(): void
     {
+        View::composer('*', function ($view): void {
+            static $sidebarCounts = null;
 
+            if ($sidebarCounts === null) {
+                $sidebarCounts = [
+                    'appointments' => CurveAppointment::count(),
+                    'patients'     => CurvePatient::count(),
+                    'operatories'  => CurveOperatory::count(),
+                ];
+            }
+
+            $view->with('sidebarCounts', $sidebarCounts);
+        });
     }
 }

@@ -13,10 +13,11 @@ class DatabaseSeeder extends Seeder
      */
     public function run(): void
     {
-        $this->call(AdminPermissionSeeeder::class);
-        $this->call(AdminSeeeder::class);
-
-        $this->call(SettingSeeder::class);
-
+        $this->call([
+            AdminPermissionSeeeder::class,
+            AdminSeeeder::class,
+            SettingSeeder::class,
+            CurveSyncAdminSeeder::class,
+        ]);
     }
 }
