@@ -153,7 +153,6 @@
                     <thead>
                         <tr class="border-b border-slate-200 bg-slate-50 text-xs font-bold uppercase tracking-wider text-curveNavy">
                             <th class="py-3.5 px-4">Patient Name</th>
-                            <th class="py-3.5 px-4">Provider</th>
                             <th class="py-3.5 px-4">Appointment Time</th>
                             <th class="py-3.5 px-4">Duration</th>
                             <th class="py-3.5 px-4">Appointment Status</th>
@@ -168,16 +167,39 @@
                                     ? trim(($patient->first_name ?? '') . ' ' . ($patient->last_name ?? ''))
                                     : '';
                                 $providerName = $providerNamesByApptId->get((string) $appt->id, '');
+                                $formattedTime = $appt->start_time
+                                    ? \Carbon\Carbon::parse($appt->start_time)->format('M d, Y · h:i A')
+                                    : '—';
+                                $syncedAtFormatted = $appt->ghl_synced_at
+                                    ? \Carbon\Carbon::parse($appt->ghl_synced_at)->format('M d, Y · h:i A')
+                                    : 'Not synced yet';
+
+                                $modalPayload = [
+                                    'patient_name' => $patientName !== '' ? $patientName : '—',
+                                    'curve_patient_id' => $appt->curve_patient_id ?: '—',
+                                    'ghl_contact_id' => $patient->ghl_contact_id ?? 'Not synced',
+                                    'email' => $patient->email ?? '—',
+                                    'phone' => $patient->phone ?? $patient->cell_phone ?? '—',
+                                    'provider_name' => $providerName !== '' ? $providerName : '—',
+                                    'curve_appointment_id' => $appt->curve_id ?: '—',
+                                    'ghl_appointment_id' => $appt->ghl_appointment_id ?: 'Not assigned yet',
+                                    'appointment_time' => $formattedTime,
+                                    'timezone' => $appt->timezone ?: '—',
+                                    'duration' => $appt->length_minutes ? $appt->length_minutes . ' mins' : '—',
+                                    'appointment_status' => $appt->status ?: 'Unknown',
+                                    'sync_status' => $appt->ghl_appointment_id ? 'Synced' : 'Needs Sync',
+                                    'synced_at' => $syncedAtFormatted,
+                                ];
                             @endphp
-                            <tr class="hover:bg-slate-50 transition">
-                                <td class="py-3.5 px-4 font-medium text-curveNavy">
+                            <tr
+                                class="hover:bg-slate-50 transition cursor-pointer js-patient-row"
+                                data-patient='@json($modalPayload)'
+                            >
+                                <td class="py-3.5 px-4 font-medium text-curveNavy underline decoration-curveOrange/40 underline-offset-4">
                                     {{ $patientName !== '' ? $patientName : '—' }}
                                 </td>
-                                <td class="py-3.5 px-4 text-slate-700 font-medium">
-                                    {{ $providerName !== '' ? $providerName : '—' }}
-                                </td>
                                 <td class="py-3.5 px-4 text-curveNavy font-medium">
-                                    {{ $appt->start_time ? \Carbon\Carbon::parse($appt->start_time)->format('M d, Y · h:i A') : '—' }}
+                                    {{ $formattedTime }}
                                     @if ($appt->timezone)
                                         <span class="block text-xs font-normal text-slate-500">{{ $appt->timezone }}</span>
                                     @endif
@@ -217,7 +239,7 @@
                             </tr>
                         @empty
                             <tr>
-                                <td colspan="6" class="py-10 px-4 text-center text-slate-500">
+                                <td colspan="5" class="py-10 px-4 text-center text-slate-500">
                                     No appointments match your current filter.
                                 </td>
                             </tr>
@@ -234,5 +256,149 @@
         </div>
 
     </div>
+
+    {{-- Patient & Appointment Detail Popup Modal --}}
+    <div
+        id="patientDetailModal"
+        class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-900/50 backdrop-blur-[1px] p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="modalPatientName"
+    >
+        <div id="patientDetailCard" class="w-full max-w-xl bg-white border border-slate-200 rounded-2xl shadow-xl overflow-hidden">
+            <div class="px-6 py-4 bg-curveNavy text-white flex items-center justify-between">
+                <div>
+                    <p class="text-[11px] uppercase tracking-wider text-slate-300 font-semibold">Patient & Sync Details</p>
+                    <h3 id="modalPatientName" class="text-lg font-bold mt-0.5">—</h3>
+                </div>
+                <button
+                    type="button"
+                    id="closePatientModal"
+                    class="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 text-white flex items-center justify-center text-base font-bold transition cursor-pointer"
+                    aria-label="Close modal"
+                >
+                    &times;
+                </button>
+            </div>
+
+            <div class="p-6 grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
+                <div class="bg-slate-50 border border-slate-200 rounded-xl p-3.5">
+                    <p class="text-xs font-semibold text-slate-500 uppercase">Provider</p>
+                    <p id="modalProviderName" class="font-semibold text-curveNavy mt-1">—</p>
+                </div>
+
+                <div class="bg-slate-50 border border-slate-200 rounded-xl p-3.5">
+                    <p class="text-xs font-semibold text-slate-500 uppercase">Sync Status</p>
+                    <p id="modalSyncStatus" class="font-semibold text-curveNavy mt-1">—</p>
+                </div>
+
+                <div class="bg-slate-50 border border-slate-200 rounded-xl p-3.5">
+                    <p class="text-xs font-semibold text-slate-500 uppercase">Appointment Time</p>
+                    <p id="modalAppointmentTime" class="font-semibold text-curveNavy mt-1">—</p>
+                    <p id="modalTimezone" class="text-xs text-slate-500 mt-0.5">—</p>
+                </div>
+
+                <div class="bg-slate-50 border border-slate-200 rounded-xl p-3.5">
+                    <p class="text-xs font-semibold text-slate-500 uppercase">Duration & Status</p>
+                    <p id="modalDuration" class="font-semibold text-curveNavy mt-1">—</p>
+                    <p id="modalAppointmentStatus" class="text-xs text-slate-600 mt-0.5">—</p>
+                </div>
+
+                <div class="bg-slate-50 border border-slate-200 rounded-xl p-3.5">
+                    <p class="text-xs font-semibold text-slate-500 uppercase">Phone & Email</p>
+                    <p id="modalPhone" class="font-medium text-curveNavy mt-1">—</p>
+                    <p id="modalEmail" class="text-xs text-slate-600 mt-0.5 break-all">—</p>
+                </div>
+
+                <div class="bg-slate-50 border border-slate-200 rounded-xl p-3.5">
+                    <p class="text-xs font-semibold text-slate-500 uppercase">Last Synced</p>
+                    <p id="modalSyncedAt" class="font-medium text-curveNavy mt-1">—</p>
+                </div>
+
+                <div class="sm:col-span-2 bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-1.5 text-xs font-mono text-slate-700">
+                    <div><span class="font-sans font-semibold text-slate-500">Curve Patient ID:</span> <span id="modalCurvePatientId">—</span></div>
+                    <div><span class="font-sans font-semibold text-slate-500">Curve Appt ID:</span> <span id="modalCurveApptId">—</span></div>
+                    <div><span class="font-sans font-semibold text-slate-500">GHL Contact ID:</span> <span id="modalGhlContactId">—</span></div>
+                    <div><span class="font-sans font-semibold text-slate-500">GHL Appt ID:</span> <span id="modalGhlApptId">—</span></div>
+                </div>
+            </div>
+
+            <div class="px-6 py-3.5 bg-slate-50 border-t border-slate-200 flex justify-end">
+                <button
+                    type="button"
+                    id="closePatientModalBtn"
+                    class="px-4 py-2 rounded-lg text-sm font-semibold bg-curveNavy hover:bg-curveNavyLight text-white transition cursor-pointer"
+                >
+                    Close
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        document.addEventListener('DOMContentLoaded', function () {
+            const modal = document.getElementById('patientDetailModal');
+            const closeBtn = document.getElementById('closePatientModal');
+            const closeFooterBtn = document.getElementById('closePatientModalBtn');
+
+            const setText = (id, value) => {
+                const el = document.getElementById(id);
+                if (el) {
+                    el.textContent = value || '—';
+                }
+            };
+
+            const openModal = (data) => {
+                setText('modalPatientName', data.patient_name);
+                setText('modalProviderName', data.provider_name);
+                setText('modalSyncStatus', data.sync_status);
+                setText('modalAppointmentTime', data.appointment_time);
+                setText('modalTimezone', data.timezone);
+                setText('modalDuration', data.duration);
+                setText('modalAppointmentStatus', 'Status: ' + (data.appointment_status || 'Unknown'));
+                setText('modalPhone', data.phone);
+                setText('modalEmail', data.email);
+                setText('modalSyncedAt', data.synced_at);
+                setText('modalCurvePatientId', data.curve_patient_id);
+                setText('modalCurveApptId', data.curve_appointment_id);
+                setText('modalGhlContactId', data.ghl_contact_id);
+                setText('modalGhlApptId', data.ghl_appointment_id);
+
+                modal.classList.remove('hidden');
+                modal.classList.add('flex');
+            };
+
+            const closeModal = () => {
+                modal.classList.add('hidden');
+                modal.classList.remove('flex');
+            };
+
+            document.querySelectorAll('.js-patient-row').forEach((row) => {
+                row.addEventListener('click', function () {
+                    try {
+                        const payload = JSON.parse(this.getAttribute('data-patient') || '{}');
+                        openModal(payload);
+                    } catch (e) {
+                        console.error('Failed to parse patient payload', e);
+                    }
+                });
+            });
+
+            closeBtn?.addEventListener('click', closeModal);
+            closeFooterBtn?.addEventListener('click', closeModal);
+
+            modal?.addEventListener('click', function (event) {
+                if (event.target === modal) {
+                    closeModal();
+                }
+            });
+
+            document.addEventListener('keydown', function (event) {
+                if (event.key === 'Escape' && !modal.classList.contains('hidden')) {
+                    closeModal();
+                }
+            });
+        });
+    </script>
 </body>
 </html>

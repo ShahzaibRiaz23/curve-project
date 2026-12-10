@@ -64,7 +64,7 @@ class SyncDashboardController extends Controller
         $patientsByCurveId = $patientIdsOnPage !== []
             ? CurvePatient::query()
                 ->whereIn('curve_id', $patientIdsOnPage)
-                ->get(['curve_id', 'first_name', 'last_name'])
+                ->get()
                 ->keyBy(fn (CurvePatient $p): string => (string) $p->curve_id)
             : collect();
 
