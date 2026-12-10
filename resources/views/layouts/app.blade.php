@@ -9,7 +9,7 @@
     <script>
         tailwind.config = { theme: { extend: { colors: { curveNavy: '#0b2239', curveOrange: '#f26522' } } } };
     </script>
-    @vite(['resources/css/app.css', 'resources/js/app.js'])
+    @vite(['resources/css/app.css', 'resources/js/app.js'],'build')
 </head>
 
 <body class="bg-slate-100 text-slate-900 antialiased">
