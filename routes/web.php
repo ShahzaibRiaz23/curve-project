@@ -9,6 +9,7 @@ use App\Http\Controllers\PatientController;
 use App\Http\Controllers\SyncDashboardController;
 use App\Http\Controllers\TestAppointmentSyncController;
 use App\Http\Middleware\VerifyCurveSyncKey;
+use App\Models\GhlLocation;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Route;

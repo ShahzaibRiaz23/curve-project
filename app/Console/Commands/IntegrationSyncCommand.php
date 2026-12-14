@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Console\Commands;
 
+use App\Models\GhlLocation;
 use App\Services\CurveSyncService;
 use App\Services\GhlSyncService;
 use Illuminate\Console\Command;
@@ -40,7 +41,19 @@ class IntegrationSyncCommand extends Command
         }
 
         if ($only === '' || $only === 'ghl_appointments') {
-            $summaries[] = $this->runSyncMethod($ghlSyncService, 'syncAppointmentsFromGhl', $limit);
+            $locations = GhlLocation::where('is_active', true)->orderBy('id')->get();
+
+            if ($locations->isNotEmpty()) {
+                foreach ($locations as $location) {
+                    $scopedService = $ghlSyncService->forLocation($location);
+                    $locationSummary = $this->runSyncMethod($scopedService, 'syncAppointmentsFromGhl', $limit);
+                    $baseEntity = (string) ($locationSummary['entity'] ?? 'ghl_appointments');
+                    $locationSummary['entity'] = "{$baseEntity} [{$location->name}]";
+                    $summaries[] = $locationSummary;
+                }
+            } else {
+                $summaries[] = $this->runSyncMethod($ghlSyncService, 'syncAppointmentsFromGhl', $limit);
+            }
         }
 
         $hasErrors = false;

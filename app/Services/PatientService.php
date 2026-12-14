@@ -97,7 +97,11 @@ class PatientService
         }
 
         if ($phone) {
-            $patient = CurvePatient::where('phone', $phone)->first();
+            $normPhone = $this->normalizePhoneDigits($phone);
+            $patient = CurvePatient::where('phone', $phone)
+                ->when($normPhone, fn($q) => $q->orWhere('phone', $normPhone))
+                ->first();
+
             if ($patient) {
                 return $this->updatePatientFromGhl($patient, $ghlContactData, $ghlContactId ? (string) $ghlContactId : null);
             }
@@ -112,7 +116,7 @@ class PatientService
             'firstName' => $ghlContactData['firstName'] ?? $ghlContactData['first_name'] ?? 'Guest',
             'lastName' => $ghlContactData['lastName'] ?? $ghlContactData['last_name'] ?? 'Patient',
             'email' => $email,
-            'cellPhone' => $phone ? ['number' => $phone, 'extension' => null] : null,
+            'cellPhone' => $this->formatPhone($phone),
             'preferredClinicId' => $preferredClinicId,
             'defaultDentistId' => $defaultDentistId,
             'preferredContactMethod' => 'Cell phone',
@@ -155,7 +159,10 @@ class PatientService
             $incomingPhone = $ghlContactData['phone'];
             if (!$this->phonesMatch($incomingPhone, $patient->phone)) {
                 if ($incomingPhone !== null && $incomingPhone !== '') {
-                    $payload['cellPhone'] = $this->formatPhone($incomingPhone);
+                    $formattedPhone = $this->formatPhone($incomingPhone);
+                    if ($formattedPhone !== null) {
+                        $payload['cellPhone'] = $formattedPhone;
+                    }
                 }
                 $attributes['phone'] = $incomingPhone;
             }
@@ -332,7 +339,7 @@ class PatientService
     }
 
     /**
-     * Format phone object { number, extension }.
+     * Format phone object { number, extension } with 7, 10, or 11 valid digits.
      */
     protected function formatPhone(mixed $phone): ?array
     {
@@ -340,21 +347,41 @@ class PatientService
             return null;
         }
 
-        if (is_string($phone)) {
-            return [
-                'number' => $phone,
-                'extension' => null,
-            ];
-        }
+        $extension = null;
 
         if (is_array($phone)) {
-            return [
-                'number' => (string) ($phone['number'] ?? ''),
-                'extension' => isset($phone['extension']) ? (string) $phone['extension'] : null,
-            ];
+            $extension = isset($phone['extension']) && $phone['extension'] !== ''
+                ? preg_replace('/\D+/', '', (string) $phone['extension'])
+                : null;
+            $phone = $phone['number'] ?? null;
         }
 
-        return null;
+        if (!is_string($phone) && !is_numeric($phone)) {
+            return null;
+        }
+
+        $digits = preg_replace('/\D+/', '', (string) $phone);
+        if (!is_string($digits) || $digits === '') {
+            return null;
+        }
+
+        if (strlen($digits) === 11 && str_starts_with($digits, '1')) {
+            $digits = substr($digits, 1);
+        }
+
+        if (!in_array(strlen($digits), [7, 10, 11], true)) {
+            Log::warning('Skipping invalid phone number for Curve payload.', [
+                'raw_phone' => $phone,
+                'digits' => $digits,
+            ]);
+
+            return null;
+        }
+
+        return [
+            'number' => $digits,
+            'extension' => $extension ?: null,
+        ];
     }
 
     /**
